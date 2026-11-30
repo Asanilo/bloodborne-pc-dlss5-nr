@@ -65,6 +65,7 @@ struct Frame {
     /// Asynchronous frame generation (FrameGeneration::Async): the generated frames, waited for
     /// and encoded when shown (PresentImage), with this frame's encoding.
     std::array<FrameGeneration::Output, MaxInterp> interp_async{};
+    FrameGeneration::LutSnapshot interp_lut;
     EncodePass::Settings interp_encode{};
     vk::Format interp_view_format{};
     /// Low latency: the frame's ID for the driver (0: a blank frame).
@@ -94,6 +95,7 @@ public:
     Frame* PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute, VAddr cpu_address);
     /// Frame generation's frame `index` generated before `frame` (PrepareFrame): encoded into
     /// the frame's extra image like the real one.
+    bool EnsureInterpolated(Frame* frame, u32 index);
     void EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk::Format format, u32 width,
                             u32 height, vk::Format display_view_format,
                             const EncodePass::Settings& encode,
@@ -119,10 +121,8 @@ private:
                        vk::Extent2D extent, vk::Image source = {});
     /// Shows `source` (or the frame's image) in the next swapchain image; false: none shown.
     /// `last`: the frame's final present (signals its fence).
-    /// `generated`: an asynchronous generated frame (waited for already), encoded first into the
-    /// frame's image `index`; given back to the frame generation once submitted.
-    bool PresentImage(Frame* frame, vk::Image source, bool last,
-                      const FrameGeneration::Output* generated = nullptr, u32 index = 0);
+    /// `async_count`: the whole borrowed batch to encode in the first present submission.
+    bool PresentImage(Frame* frame, vk::Image source, bool last, u32 index = 0, u32 async_count = 0);
 
     Frontend::WindowSDL& window;
     Instance instance;

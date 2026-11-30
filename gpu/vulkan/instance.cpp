@@ -400,15 +400,21 @@ void Instance::CreateDevice() {
     static constexpr std::array<float, 2> graphics_priorities{1.f, 1.f};
     const bool split_queue = bb_env_on("BB_DLSSG_DIRECT") && bb_env_on("BB_DLSSG_PRESENT_QUEUE") &&
                              graphics->queueCount >= 2;
+#ifndef _WIN32
+    const bool dlss_compute = properties.vendorID == 0x10de && bb_env_on("BB_DLSSG_ASYNC");
+#else
+    const bool dlss_compute = false;
+#endif
     std::vector<vk::DeviceQueueCreateInfo> queues{{
         .queueFamilyIndex = graphics_family,
         .queueCount = split_queue ? 2u : 1u,
         .pQueuePriorities = graphics_priorities.data(),
     }};
     // The compute family: queue 0 for readbacks (BB_READBACK_QUEUE=0: none), the next one for
-    // asynchronous compute (BB_FG_ASYNC=1; none by default).
+    // asynchronous FSR or DLSS frame generation.
     static constexpr std::array<float, 2> compute_priorities{1.0f, 1.0f};
     u32 async_index = NoFamily;
+    u32 dlss_compute_index = NoFamily;
     {
         const auto compute = std::ranges::find_if(families, [](const auto& family) {
             return !(family.queueFlags & vk::QueueFlagBits::eGraphics) &&
@@ -423,6 +429,10 @@ void Instance::CreateDevice() {
             if (const char* env = bb_env("BB_FG_ASYNC");
                 env && env[0] == '1' && compute->queueCount > count) {
                 async_index = count++;
+            }
+            // Leave the existing readback and FSR queue selection in place.
+            if (dlss_compute && async_index == NoFamily && compute->queueCount > count) {
+                dlss_compute_index = count++;
             }
             if (count > 0) {
                 compute_family = u32(compute - families.begin());
@@ -663,6 +673,12 @@ void Instance::CreateDevice() {
     }
     graphics_queue = device->getQueue(graphics_family, 0);
     present_queue = split_queue ? device->getQueue(graphics_family, 1) : graphics_queue;
+    if (dlss_compute_index != NoFamily) {
+        dlss_fg_queue = device->getQueue(compute_family, dlss_compute_index);
+        std::printf("DLSS-G: dedicated compute family %u queue %u\n", compute_family, dlss_compute_index);
+    } else if (dlss_compute) {
+        std::puts("DLSS-G: no spare dedicated compute queue. Using the standard graphics path.");
+    }
     if (split_queue) std::printf("DLSS-G: separate presentation queue in graphics family %u\n", graphics_family);
     if (readback_family != NoFamily) {
         readback_queue = device->getQueue(readback_family, 0);

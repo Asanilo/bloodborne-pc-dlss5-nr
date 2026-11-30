@@ -53,6 +53,7 @@ public:
     HostImage& operator=(HostImage&& other) noexcept;
 
     void Create(const vk::ImageCreateInfo& create_info);
+    vk::Result TryCreate(const vk::ImageCreateInfo& create_info);
     void Destroy();
     /// Pooled images given back: all (`keep_bytes` 0) or down to `keep_bytes`.
     static void TrimRecycled(vk::DeviceSize keep_bytes);

@@ -195,6 +195,11 @@ HostImage& HostImage::operator=(HostImage&& other) noexcept {
 }
 
 void HostImage::Create(const vk::ImageCreateInfo& create_info) {
+    const auto result = TryCreate(create_info);
+    ASSERT_MSG(result == vk::Result::eSuccess, "image allocation: {}", vk::to_string(result));
+}
+
+vk::Result HostImage::TryCreate(const vk::ImageCreateInfo& create_info) {
     ASSERT(!image);
     image_ci = create_info;
     if (recyclable && RecycleCap() != 0) {
@@ -213,13 +218,13 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
                                 static_cast<unsigned long long>(recycle_hits),
                                 static_cast<unsigned long long>(recycled_bytes >> 20));
                 }
-                return;
+                return vk::Result::eSuccess;
             }
         }
     }
     // A spare made ahead on the spare thread (image_spares.h): no create or bind on this one.
     if (recyclable && device && ImageSpares::Take(allocator, image_ci, image, allocation, size_bytes)) {
-        return;
+        return vk::Result::eSuccess;
     }
     const VmaAllocationCreateFlags dedicated =
         ImageSpares::MemoryFlags(device, image_ci) & VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
@@ -256,6 +261,10 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
     const auto t2 = split_now();
     if (split && result == VK_SUCCESS) {
         result = vmaBindImageMemory(allocator, allocation, handle);
+        if (result != VK_SUCCESS) {
+            device.destroyImage(vk::Image{handle});
+            vmaFreeMemory(allocator, std::exchange(allocation, {}));
+        }
     }
     const auto t3 = split_now();
     BbStats::t_img_create.fetch_add(split_ns(t0, t1), std::memory_order_relaxed);
@@ -272,7 +281,10 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
                     u32(VkImageUsageFlags(image_ci.usage)), (unsigned long long)(alloc_info.size >> 10),
                     dedicated ? " dedicated" : "", split_ns(t1, t2) / 1e6, split_ns(t2, t3) / 1e6);
     }
-    ASSERT_MSG(result == VK_SUCCESS, "image allocation: {}", vk::to_string(vk::Result{result}));
+    if (result != VK_SUCCESS) {
+        allocation = {};
+        return vk::Result{result};
+    }
     image = handle;
     size_bytes = alloc_info.size;
     BbStats::image_new_bytes.fetch_add(size_bytes, std::memory_order_relaxed);
@@ -280,6 +292,7 @@ void HostImage::Create(const vk::ImageCreateInfo& create_info) {
     if (recyclable && device) {
         ImageSpares::NoteMade(image_ci, size_bytes); // its shape gets spares from now on
     }
+    return vk::Result::eSuccess;
 }
 
 u32 ImageSpares::MemoryFlags(vk::Device device, const vk::ImageCreateInfo& ci) {

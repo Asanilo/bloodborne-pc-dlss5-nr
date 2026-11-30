@@ -377,7 +377,21 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
     frame->check_cascade = false;
     if (upscaled && upscaler.GetFrameGeneration()) {
         std::array<FrameGeneration::Output, FrameGeneration::MaxGenerated> interp{};
-        const u32 generated = upscaler.GetFrameGeneration()->TakeOutputs(cpu_address, interp);
+        auto& generation = *upscaler.GetFrameGeneration();
+        u32 generated = generation.TakeOutputs(cpu_address, interp);
+        if (generated && interp[0].wait_semaphore) {
+            const auto& first = interp[0];
+            if (first.width == display.width && first.height == display.height &&
+                generation.CaptureDisplayLut(frame->interp_lut, std::span(interp).first(generated))) {
+                frame->interp_async = interp;
+                frame->interp_count = generated;
+                frame->interp_encode = encode;
+                frame->interp_view_format = view_info.format;
+            } else {
+                generation.ReleaseOutputs(first.target, first.frame, {}, 0);
+            }
+            generated = 0; // The queued group is encoded by the presenter.
+        }
         static_assert(FrameGeneration::MaxGenerated <= Frame::MaxInterp);
         if (generated && interp[0].disable_interpolation) {
             if (!frame->cascade_status) {
@@ -408,19 +422,6 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
             });
         }
         for (u32 i = 0; i < generated; ++i) {
-            if (interp[i].wait_semaphore) {
-                // Asynchronous: encoded when shown, once the compute queue made it; one of
-                // another size is given back unshown.
-                if (interp[i].width == display.width && interp[i].height == display.height) {
-                    frame->interp_async[frame->interp_count++] = interp[i];
-                    frame->interp_encode = encode;
-                    frame->interp_view_format = view_info.format;
-                } else {
-                    upscaler.GetFrameGeneration()->ReleaseOutput(interp[i].target, interp[i].frame,
-                                                                 {}, 0);
-                }
-                continue;
-            }
             if (interp[i].width == display.width && interp[i].height == display.height) {
                 upscaler.GetFrameGeneration()->ApplyDisplayLut(interp[i]);
                 // BB_FG_DUMP_TRIGGER=<file> (diagnostics): the real frame's display image and
@@ -446,7 +447,7 @@ Frame* Presenter::PrepareFrame(const BbVideoOut::BufferAttributeGroup& attribute
                 upscaler.GetFrameGeneration()->FinishDirectTail();
             }
         }
-        if (generated == 5 && frame->interp_count == generated) {
+        if (frame->interp_count == 5 && (generated == 5 || frame->interp_async[0].wait_semaphore)) {
             BbTimeline::Note(BbTimeline::DirectSixGroup, interp[0].frame, draw_scheduler.CurrentTick());
             if (frame->first_phase_tick) {
                 BbTimeline::Note(BbTimeline::DirectSixEarly, frame->first_phase_tick, draw_scheduler.CurrentTick());
@@ -519,13 +520,10 @@ void Presenter::SetExpectedSize(u32 width, u32 height) {
     expected_height.store(height, std::memory_order_relaxed);
 }
 
-void Presenter::EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk::Format format,
-                                   u32 width, u32 height, vk::Format display_view_format,
-                                   const EncodePass::Settings& encode,
-                                   vk::CommandBuffer present_cmdbuf) {
+bool Presenter::EnsureInterpolated(Frame* frame, u32 index) {
     const vk::Device device = instance.GetDevice();
     if (index >= Frame::MaxInterp) {
-        return;
+        return false;
     }
     vk::Image& interp_image = frame->interp_image[index];
     vk::ImageView& interp_view = frame->interp_view[index];
@@ -546,16 +544,34 @@ void Presenter::EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk:
         VkImage created{};
         if (vmaCreateImage(instance.GetAllocator(), &image_info, &alloc_info, &created,
                            &frame->interp_allocation[index], nullptr) != VK_SUCCESS) {
-            return;
+            return false;
         }
-        interp_image = created;
-        interp_view = Check<"create a frame view">(device.createImageView({
-            .image = interp_image,
+        const auto view = device.createImageView({
+            .image = vk::Image{created},
             .viewType = vk::ImageViewType::e2D,
             .format = swapchain.GetSurfaceFormat().format,
             .subresourceRange = ColorRange,
-        }));
+        });
+        if (view.result == vk::Result::eErrorOutOfDeviceMemory ||
+            view.result == vk::Result::eErrorOutOfHostMemory) {
+            vmaDestroyImage(instance.GetAllocator(), created, frame->interp_allocation[index]);
+            frame->interp_allocation[index] = {};
+            return false;
+        }
+        interp_view = Check<"create a frame view">(view);
+        interp_image = created;
     }
+    return true;
+}
+
+void Presenter::EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk::Format format,
+                                   u32 width, u32 height, vk::Format display_view_format,
+                                   const EncodePass::Settings& encode,
+                                   vk::CommandBuffer present_cmdbuf) {
+    if (!EnsureInterpolated(frame, index)) return;
+    const vk::Device device = instance.GetDevice();
+    const auto interp_image = frame->interp_image[index];
+    const auto interp_view = frame->interp_view[index];
     // Read as the display buffer is, with its view format: the game's display pass copies the
     // scene image's bytes as they are into a BGRA buffer, so the scene image (R8G8B8A8 by its
     // format) holds them in that order too; its own format swapped red and blue. 8-bit images are
@@ -614,6 +630,8 @@ void Presenter::EncodeInterpolated(Frame* frame, u32 index, vk::Image image, vk:
             {
                 .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
                 .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+                .dstStageMask = vk::PipelineStageFlagBits2::eAllTransfer,
+                .dstAccessMask = vk::AccessFlagBits2::eTransferRead,
                 .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
                 .newLayout = vk::ImageLayout::eGeneral,
                 .image = interp_image,
@@ -707,13 +725,29 @@ void Presenter::RecordPresent(vk::CommandBuffer cmdbuf, const Frame* frame, vk::
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
     BbTimeline::Note(BbTimeline::PresentBegin, is_reusing_frame, frame == &blank_frame);
+    const bool blank = frame == &blank_frame;
+    const bool async_group = !blank && bool(frame->interp_async[0].wait_semaphore);
+    const auto release_unread = [&] {
+        const auto& first = frame->interp_async[0];
+        if (!first.wait_semaphore) return;
+        rasterizer->GetUpscaler().GetFrameGeneration()->ReleaseOutputs(first.target, first.frame, {}, 0);
+        frame->interp_async = {};
+    };
     const auto release = [&] {
         if (!is_reusing_frame) {
             ReleaseFrame(frame);
         }
     };
-    const bool blank = frame == &blank_frame;
     u32 generated = blank ? 0 : std::min(frame->interp_count, Frame::MaxInterp);
+    if (async_group) {
+        for (u32 phase = 0; phase < generated; ++phase) {
+            if (!EnsureInterpolated(frame, phase)) {
+                TrimInterpolated(*frame, 0);
+                generated = 0;
+                break;
+            }
+        }
+    }
     if (frame->check_cascade) {
         // NGX can copy a real frame on successful Evaluate. Decide before the first Present.
         const vk::SemaphoreWaitInfo ready{.semaphoreCount = 1, .pSemaphores = &frame->ready_semaphore,
@@ -766,38 +800,42 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
         release();
         return;
     }
+    u32 presented_phases = 0;
     for (u32 i = 0; i < generated; ++i) {
-        // Asynchronous: made on the compute queue. Waited for here, on the CPU, so the graphics
-        // queue never waits for the compute one (the next frame's work runs beside it).
-        const FrameGeneration::Output* made =
-            frame->interp_async[i].wait_semaphore ? &frame->interp_async[i] : nullptr;
-        if (made) {
-            const vk::Semaphore semaphore = made->wait_semaphore;
-            const u64 value = made->wait_value;
+        const bool encode_group = i == 0 && async_group;
+        if (encode_group) {
+            // Keep the graphics queue free until the whole compute batch is ready.
+            const auto& first = frame->interp_async[0];
             BbStats::WaitTimer timer{BbStats::present_wait_ns};
             if (instance.GetDevice().waitSemaphores(
-                    {.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &value},
+                    {.semaphoreCount = 1, .pSemaphores = &first.wait_semaphore,
+                     .pValues = &first.wait_value},
                     250'000'000) != vk::Result::eSuccess) {
-                rasterizer->GetUpscaler().GetFrameGeneration()->ReleaseOutput(made->target, made->frame, {}, 0);
-                continue; // not made in time: the real frame only
+                break; // Keep the real frame when the whole generated group is late.
             }
         } else if (!frame->interp_image[i]) {
             break;
         }
-        static std::atomic<u64> shown{0};
-        if (const u64 n = ++shown; n == 1 || n % 1000 == 0) {
-            std::printf("Frame generation: %llu generated frames shown\n", (unsigned long long)n);
-        }
         LowLatency::Get().PresentStart(frame->present_id, true);
-        const bool presented = PresentImage(frame, made ? vk::Image{} : frame->interp_image[i], false, made, i);
+        const bool presented = PresentImage(frame, frame->interp_image[i], false, i,
+                                            encode_group ? generated : 0);
         LowLatency::Get().PresentEnd(frame->present_id, true);
+        if (async_group && !presented) break;
         if (presented) {
+            ++presented_phases;
+            static std::atomic<u64> shown{0};
+            if (const u64 n = ++shown; n == 1 || n % 1000 == 0) {
+                std::printf("Frame generation: %llu generated frames shown\n", (unsigned long long)n);
+            }
             const double at_ms = interval_ms * double(i + 1) / double(generated + 1);
             std::this_thread::sleep_until(now + std::chrono::duration_cast<Clock::duration>(
                                                     std::chrono::duration<double, std::milli>(
                                                         std::clamp(at_ms, 1.0, 50.0))));
         }
     }
+    if (presented_phases != generated)
+        BbSettings::Get().frame_gen_now.store(int(presented_phases), std::memory_order_relaxed);
+    release_unread();
     LowLatency::Get().PresentStart(blank ? 0 : frame->present_id, false);
     if (!PresentImage(frame, {}, true) && !blank) {
         // A skipped present may leave the previous fence signaled while the draw encode runs.
@@ -808,23 +846,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool) {
     release();
 }
 
-bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last,
-                             const FrameGeneration::Output* generated, u32 index) {
-    // An asynchronous generated frame goes back to the frame generation however this ends: with
-    // the submission that read it, or unread.
-    u64 generated_tick = 0;
-    struct GiveBack {
-        Presenter& self;
-        const FrameGeneration::Output* output;
-        const u64& tick;
-        ~GiveBack() {
-            if (output) {
-                self.rasterizer->GetUpscaler().GetFrameGeneration()->ReleaseOutput(
-                    output->target, output->frame,
-                    tick ? self.present_scheduler.GetWorkSemaphore()->Handle() : vk::Semaphore{}, tick);
-            }
-        }
-    } give_back{*this, generated, generated_tick};
+bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last, u32 index, u32 async_count) {
     const u32 width = u32(window.GetWidth());
     const u32 height = u32(window.GetHeight());
     // Nothing to present to while the window is minimised (a 0x0 surface, issue #31).
@@ -866,14 +888,16 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last,
     }
 
     const auto cmdbuf = present_scheduler.CommandBuffer();
-    if (generated) {
-        // Its LUT and encoding (PrepareFrame does both for the real frame and, synchronous, for
-        // the generated ones in the draw stream).
-        rasterizer->GetUpscaler().GetFrameGeneration()->RecordDisplayLut(cmdbuf, *generated);
-        EncodeInterpolated(frame, index, generated->image, generated->format, generated->width,
-                           generated->height, frame->interp_view_format, frame->interp_encode,
-                           cmdbuf);
-        source = frame->interp_image[index];
+    if (async_count) {
+        auto& generation = *rasterizer->GetUpscaler().GetFrameGeneration();
+        for (u32 phase = 0; phase < async_count; ++phase) {
+            const auto& output = frame->interp_async[phase];
+            generation.RecordDisplayLut(cmdbuf, output);
+            EncodeInterpolated(frame, phase, output.image, output.format, output.width,
+                               output.height, frame->interp_view_format, frame->interp_encode,
+                               cmdbuf);
+        }
+        frame->interp_count = 0; // The queued frame is consumed even when its real image is reused.
     }
     if (!blank && last) {
         DumpFinalFrameIfDue(instance, present_scheduler, cmdbuf, frame->image, frame->width,
@@ -919,17 +943,25 @@ bool Presenter::PresentImage(Frame* frame, vk::Image source, bool last,
             info.AddSignal(frame->present_done);
         }
     }
-    if (generated) {
-        // Reached already (Present waited on the CPU): the compute queue's writes made visible.
-        info.AddWait(generated->wait_semaphore, generated->wait_value);
+    if (async_count) {
+        // Reached already (Present waited on the CPU): make the compute queue's writes visible.
+        const auto& first = frame->interp_async[0];
+        info.AddWait(first.wait_semaphore, first.wait_value);
     }
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     const u64 present_id = !blank && last && !source ? frame->present_id : 0;
     info.present_id = present_id; // low latency: the frame's own present
-    if (generated) {
-        generated_tick = present_scheduler.CurrentTick();
-    }
+    const u64 reader_tick = present_scheduler.CurrentTick();
     present_scheduler.Flush(info);
+    if (async_count) {
+        // All later phases use Frame-owned images. The next compute job waits on this
+        // submission before writing through the returned batch.
+        present_scheduler.WaitSubmitted(reader_tick);
+        const auto& first = frame->interp_async[0];
+        rasterizer->GetUpscaler().GetFrameGeneration()->ReleaseOutputs(
+            first.target, first.frame, present_scheduler.GetWorkSemaphore()->Handle(), reader_tick);
+        frame->interp_async = {};
+    }
     {
         std::scoped_lock lock{Scheduler::submit_mutex};
         BbStats::WaitTimer timer{BbStats::present_call_ns};

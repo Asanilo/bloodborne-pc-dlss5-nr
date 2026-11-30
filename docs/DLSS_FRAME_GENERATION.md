@@ -83,6 +83,26 @@ stripe moved 24 output pixels and its matching guide velocity was −12
 render pixels. Giving it −24 render pixels instead preserved stock midpoint
 identity but failed the ideal fractional-position check.
 
+### Optional dedicated compute queue
+
+Set `BB_DLSSG_ASYNC=1` before launch to request a dedicated Vulkan compute
+queue for Linux DLSS frame generation. The game snapshots colour and motion
+and alternates its depth and HUD-less inputs. Stock NGX runs at 2x; the direct
+executor runs at fixed 3x–6x. The complete group becomes ready on one timeline
+signal. The presenter encodes its phases into its own images in the first
+presentation submission, then retires the generation outputs at that reader
+tick so they can be reused while the encoded images are paced. It captures the
+game's brightness LUT on the draw queue before the game can recycle its view.
+The 6x early-first-phase experiment applies to the draw-queue route only.
+
+The queue requires additional VRAM. At 6x the three producer slots can use
+ten more RGBA8 output textures than the original route (about 79 MiB at 1080p
+or 316 MiB at 4K, before alignment and input snapshots). Unavailable queue
+capacity or an output allocation exceeding the available budget keeps or
+returns generation to the draw queue. The existing FSR async queue takes
+priority when explicitly requested. Omit `BB_DLSSG_ASYNC` to use the
+original draw-queue route.
+
 ### Resolution and preset changes
 
 The output table covers the 35 menu sizes up to 3840×2160 in pixel count, including

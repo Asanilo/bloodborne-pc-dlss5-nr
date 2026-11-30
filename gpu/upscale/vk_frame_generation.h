@@ -116,7 +116,7 @@ public:
         u32 width, height;
         u64 frame;
         /// Asynchronous: ready once `wait_semaphore` reaches `wait_value` (the presenter waits on
-        /// the CPU, encodes it then with RecordDisplayLut and gives it back with ReleaseOutput).
+        /// the CPU, encodes it then with RecordDisplayLut and gives it back with ReleaseOutputs).
         vk::Semaphore wait_semaphore{};
         u64 wait_value = 0;
         u32 target = 0;
@@ -135,12 +135,18 @@ public:
     /// Applies this frame's display LUT to a generated frame in place (General layout), so it
     /// matches the real frames on screen; nothing when no LUT was noted this frame.
     void ApplyDisplayLut(const Output& output);
+    struct LutSnapshot {
+        VideoCore::HostImage image;
+        vk::UniqueImageView view;
+    };
+    /// Capture the live draw-stream LUT before passing DLSS outputs to the presenter.
+    bool CaptureDisplayLut(LutSnapshot& snapshot, std::span<Output> outputs);
     /// Asynchronous outputs (presenter thread): the LUT noted when the output was taken, recorded
     /// into the presenter's command buffer.
     void RecordDisplayLut(vk::CommandBuffer cmdbuf, const Output& output);
-    /// The presenter is done with an asynchronous output: its last reader signals `semaphore` at
+    /// The presenter is done with an asynchronous batch: its last reader signals `semaphore` at
     /// `value` (a null semaphore: it was never read).
-    void ReleaseOutput(u32 target, u64 frame, vk::Semaphore semaphore, u64 value);
+    void ReleaseOutputs(u32 target, u64 frame, vk::Semaphore semaphore, u64 value);
     [[nodiscard]] bool Async() const noexcept {
         return async;
     }
@@ -154,7 +160,11 @@ private:
     vk::UniqueDescriptorSetLayout lut_desc_layout;
     vk::UniquePipelineLayout lut_pipeline_layout;
     vk::UniquePipeline lut_pipeline;
+    vk::UniquePipeline lut_snapshot_pipeline;
+    vk::UniqueSampler lut_snapshot_sampler;
     bool EnsureLutPipeline();
+    void BindLut(vk::CommandBuffer cmd, vk::Pipeline pipeline, vk::ImageView dest,
+                 vk::ImageView source, vk::Sampler sampler, vk::ImageLayout layout);
     void RecordLut(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageView target, u32 w, u32 h,
                    vk::ImageView view, vk::Sampler sampler, vk::ImageLayout layout);
 
@@ -165,26 +175,28 @@ private:
     void Destroy();
     /// A target for generated frame `index`, made at the scene's size and format.
     struct Target;
-    void EnsureTarget(Target& target);
+    bool EnsureTarget(Target& target, bool slot_retired = false);
     /// The scene image's view (DLSS reads it through one), kept for the image handle.
     vk::ImageView ColorView(vk::Image image, vk::Format format);
     void RecordFsr(vk::Image color, u64 id, bool reset, Target& target);
-    /// Asynchronous FSR 3.1 (Interpolate): copies, submits the frame and queues a job.
-    void InterpolateAsync(vk::Image color, VAddr display, u64 id, bool reset);
+    bool UsesAsync(int provider) const;
+    void InterpolateAsync(vk::Image color, VAddr display, u64 id, bool reset, u32 count);
     void WorkerLoop(std::stop_token stop);
     /// The worker is idle and the compute queue finished everything submitted (before a context
     /// or image the generation uses is destroyed).
     void WaitAsyncIdle();
     /// Creation info with both queue families' access when asynchronous.
     vk::ImageCreateInfo Shared(vk::ImageCreateInfo info) const;
-    void RecordDlss(vk::Image color, bool reset, u32 count, bool cascade,
+    bool RecordDlss(vk::Image color, bool reset, u32 count, bool cascade,
                     const CameraMatrices::Pose& midpoint,
                     const std::array<float, 2>& midpoint_jitter,
-                    const CameraMatrices::Pose& previous_pose);
+                    const CameraMatrices::Pose& previous_pose, std::span<Target> async_targets = {},
+                    vk::CommandBuffer async_command = {}, u64 async_tick = 0);
     void EnsureCascadeResources();
     void EnsureDlssOverlayPipelines(bool need_guides);
 #ifdef BB_NATIVE_DLSSG
-    void RecordDirect(const Dlss::FrameGenFrame& frame, std::span<const Dlss::Resource> outputs);
+    bool RecordDirect(const Dlss::FrameGenFrame& frame, std::span<const Dlss::Resource> outputs,
+                      vk::CommandBuffer async_command, u64 async_tick);
     std::unique_ptr<player_core::Core> direct_core;
     std::string direct_model;
     u64 direct_upload_tick{};
@@ -224,6 +236,9 @@ private:
     /// DLSS: the feature made (or to be made in the next recorded generation).
     std::optional<Dlss::FrameGenDesc> dlss_desc;
     bool dlss_create_pending = false;
+    bool using_dlss_queue = false;
+    int dlss_async_failed_multiplier = 0;
+    u64 stock_upload_tick = 0;
     bool cascade_supported = false;
     std::atomic<bool> cascade_failed{false};
     struct CascadeHistory {
@@ -263,6 +278,7 @@ private:
         u32 depth_copy_w = 0, depth_copy_h = 0;
         /// Asynchronous: the frame with its UI and the motion vectors (the next frame reuses both).
         VideoCore::HostImage color_copy, motion_copy;
+        vk::UniqueImageView color_copy_view, motion_copy_view;
         u64 compute_value = 0;
     };
     std::array<Inputs, 2> inputs;
@@ -283,16 +299,11 @@ private:
         u64 frame = 0;
         bool ready = false;
         vk::Buffer disable_interpolation{};
-        /// Asynchronous: written at `compute_value`; the frame ids it was last handed to the
-        /// presenter for and given back for; its last reader (`release_semaphore` at
-        /// `release_value`).
-        u64 compute_value = 0;
-        u64 handed = 0, released = 0;
-        vk::Semaphore release_semaphore{};
-        u64 release_value = 0;
+
     };
     std::mutex targets_mutex;
     VAddr ready_display{}; // the unclaimed group belongs to this display image
+    bool ready_async = false;
     std::array<Target, MaxGenerated> targets;
 #ifdef BB_NATIVE_DLSSG
     Target split_color; // Preserve the game's UI-composited color until flip.
@@ -303,13 +314,25 @@ private:
 
     // Asynchronous generation.
     bool async = false;
+    vk::Queue dlss_queue{};
     std::array<u32, 2> families{};
     vk::UniqueSemaphore compute_semaphore; ///< timeline: one value per interpolation
     u64 compute_issued = 0;                ///< the last value handed to a job
     vk::UniqueCommandPool compute_pool;
     std::array<vk::CommandBuffer, 3> compute_cmdbufs{};
-    // Only asynchronous FSR lends its output images to the present thread.
-    std::array<Target, 3> async_targets;
+    struct AsyncSlot {
+        std::array<Target, MaxGenerated> phases{};
+        u32 count{};
+        bool borrowed = false;
+        u64 frame{};
+        u64 write_value{};
+        vk::Semaphore reader{};
+        u64 read_value{};
+    };
+    // A slot belongs to one source pair. Phase images are only allocated for the current count.
+    std::array<AsyncSlot, 3> async_slots;
+    bool EnsureAsyncTargets(AsyncSlot& slot, u32 count);
+    void TrimAsyncTargets(u32 keep);
     u32 next_target = 0, ready_async_slot = 0;
     struct Job {
         FfxVkPortableFrameGenerationPrepareInfo prepare;
@@ -329,6 +352,8 @@ private:
     Job BuildFsr(vk::Image color, vk::Image motion, u64 id, bool reset, Target& target);
     /// Records `job` (graphics or compute queue).
     void RecordJob(vk::CommandBuffer cmdbuf, Job& job);
+    vk::CommandBuffer BeginAsyncJob(u64 value);
+    void SubmitAsyncJob(vk::Queue queue, vk::CommandBuffer command, const Job& job);
 
     std::jthread worker;
 };

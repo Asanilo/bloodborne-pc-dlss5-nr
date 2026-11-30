@@ -24,6 +24,7 @@
 #include "common/thread.h"
 #include "ffx_vk_portable.h"
 #include "bbgpu/shaders/fg_display_lut_comp.h"
+#include "bbgpu/shaders/fg_lut_snapshot_comp.h"
 #include "bbgpu/shaders/fg_cascade_guides_comp.h"
 #include "bbgpu/shaders/fg_cascade_hud_comp.h"
 #include "render/scheduler.h"
@@ -96,6 +97,8 @@ void ImageBarrier(vk::CommandBuffer cmdbuf, vk::Image image, vk::PipelineStageFl
         .dstAccessMask = dst_access,
         .oldLayout = old_layout,
         .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
         .image = image,
         .subresourceRange = range,
     };
@@ -209,16 +212,21 @@ FrameGeneration::FrameGeneration(const Instance& instance_, Scheduler& scheduler
         std::printf("Frame generation: %s chosen, %s\n", ProviderName(chosen),
                     Provider() == chosen ? "on" : "cannot run here: off");
     }
-    // Asynchronous FSR 3.1 on the second compute queue (Instance::GetAsyncComputeQueue).
-    if (supported && instance.GetAsyncComputeQueue()) {
+    const bool fsr_async = supported && bool(instance.GetAsyncComputeQueue());
+    if (!fsr_async && dlss_max_count >= 1) {
+        dlss_queue = instance.GetDlssFrameGenQueue();
+    }
+    if (fsr_async || dlss_queue) {
         const auto device = instance.GetDevice();
-        families = {instance.GetGraphicsQueueFamilyIndex(), instance.GetComputeQueueFamilyIndex()};
+        const u32 graphics = instance.GetGraphicsQueueFamilyIndex();
+        families = {graphics, instance.GetComputeQueueFamilyIndex()};
+        const u32 command_family = families[1];
         vk::SemaphoreTypeCreateInfo timeline{.semaphoreType = vk::SemaphoreType::eTimeline,
                                              .initialValue = 0};
         compute_semaphore = Check(device.createSemaphoreUnique({.pNext = &timeline}));
         compute_pool = Check(device.createCommandPoolUnique({
             .flags = vk::CommandPoolCreateFlagBits::eResetCommandBuffer,
-            .queueFamilyIndex = instance.GetComputeQueueFamilyIndex(),
+            .queueFamilyIndex = command_family,
         }));
         const auto cmdbufs = Check(device.allocateCommandBuffers({
             .commandPool = *compute_pool,
@@ -227,9 +235,14 @@ FrameGeneration::FrameGeneration(const Instance& instance_, Scheduler& scheduler
         }));
         std::ranges::copy(cmdbufs, compute_cmdbufs.begin());
         async = true;
-        worker = std::jthread([this](std::stop_token stop) { WorkerLoop(stop); });
-        std::printf("Frame generation: FSR 3.1 asynchronous (compute queue family %u)\n",
-                    families[1]);
+        if (dlss_queue) {
+            std::printf("DLSS-G: FG command family %u, concurrent image families %u,%u\n",
+                        command_family, families[0], families[1]);
+        } else {
+            worker = std::jthread([this](std::stop_token stop) { WorkerLoop(stop); });
+            std::printf("Frame generation: FSR 3.1 asynchronous (compute queue family %u)\n",
+                        families[1]);
+        }
     }
 }
 
@@ -243,8 +256,13 @@ FrameGeneration::~FrameGeneration() {
     Destroy();
 }
 
+bool FrameGeneration::UsesAsync(int provider) const {
+    return (using_dlss_queue && provider == BbSettings::FrameGenDlss) ||
+           (async && !dlss_queue && provider == BbSettings::FrameGenFsr3);
+}
+
 vk::ImageCreateInfo FrameGeneration::Shared(vk::ImageCreateInfo info) const {
-    if (async) {
+    if (async && families[0] != families[1]) {
         info.sharingMode = vk::SharingMode::eConcurrent;
         info.queueFamilyIndexCount = u32(families.size());
         info.pQueueFamilyIndices = families.data();
@@ -312,11 +330,13 @@ void FrameGeneration::OnDisplayWrite(VAddr address) {
     }
     const bool needs_direct = direct_enabled && provider == BbSettings::FrameGenDlss &&
         BbSettings::Get().frame_generation_multiplier.load(std::memory_order_relaxed) > 2;
-    if ((using_direct && !needs_direct) || (cascade_guides[0].image && !CascadeActive())) {
+    if ((using_direct && !needs_direct) || (using_dlss_queue && provider != BbSettings::FrameGenDlss) ||
+        (cascade_guides[0].image && !CascadeActive())) {
         Destroy();
         scene_captured = false;
         reset_next = true;
     }
+    if (provider != BbSettings::FrameGenDlss || !using_dlss_queue) TrimAsyncTargets(0);
 }
 
 void FrameGeneration::FailCascade(const char* reason) {
@@ -382,6 +402,16 @@ void FrameGeneration::Destroy() {
         last_direct_source = last_direct_present = 0;
         dlss_desc.reset();
         dlss_create_pending = false;
+        if (using_dlss_queue) {
+            for (auto& input : inputs) {
+                input.color_copy_view.reset();
+                input.color_copy.Destroy();
+                input.motion_copy_view.reset();
+                input.motion_copy.Destroy();
+            }
+        }
+        using_dlss_queue = false;
+        stock_upload_tick = 0;
         if (cascade_guides[0].image) {
             for (auto& guide : cascade_guides) {
                 guide.view.reset();
@@ -548,7 +578,12 @@ bool FrameGeneration::EnsureDlss(u32 render_width, u32 render_height, u32 width,
     BbSettings::Get().dlssg_max_multiplier = direct_profile ? int(MaxGenerated + 1) : dlss_max_count + 1;
     const int multiplier = BbSettings::Get().frame_generation_multiplier.load(std::memory_order_relaxed);
     const bool direct = direct_profile && multiplier > 2;
-    if (dlss_desc && *dlss_desc == desc && using_direct == direct) {
+    if (!dlss_desc || *dlss_desc != desc || dlss_async_failed_multiplier != multiplier) {
+        dlss_async_failed_multiplier = 0;
+    }
+    const bool queued = dlss_queue && dlss_async_failed_multiplier != multiplier &&
+                        (direct || multiplier == 2);
+    if (dlss_desc && *dlss_desc == desc && using_direct == direct && using_dlss_queue == queued) {
         return true;
     }
     Destroy(); // the FSR context or the previous feature (the GPU is done with them)
@@ -559,6 +594,7 @@ bool FrameGeneration::EnsureDlss(u32 render_width, u32 render_height, u32 width,
     }
     dlss_desc = desc;
     using_direct = direct;
+    using_dlss_queue = queued;
     dlss_create_pending = true; // made in the next recorded generation (it needs a command buffer)
     context_render_w = render_width;
     context_render_h = render_height;
@@ -606,7 +642,7 @@ void FrameGeneration::CaptureScene(const Scene& in) {
     ++stat_captured;
     // Asynchronous: the other set of inputs than the last frame's, once the interpolation that
     // read it (two frames ago, done by now as a rule) has finished.
-    in_slot = async && provider == BbSettings::FrameGenFsr3 ? u32(scene_id & 1) : 0;
+    in_slot = UsesAsync(provider) ? u32(scene_id & 1) : 0;
     if (const u64 value = In().compute_value; value != 0) {
         const vk::Semaphore semaphore = *compute_semaphore;
         (void)instance.GetDevice().waitSemaphores(
@@ -737,27 +773,16 @@ void FrameGeneration::CaptureHudless(vk::Image color) {
     });
 }
 
-void FrameGeneration::EnsureTarget(Target& target) {
+bool FrameGeneration::EnsureTarget(Target& target, bool slot_retired) {
     if (!target.image || target.format != scene.color_format || target.width != scene.width ||
         target.height != scene.height) {
-        if (target.image) {
-            if (target.compute_value) {
-                const auto semaphore = *compute_semaphore;
-                Check(instance.GetDevice().waitSemaphores(
-                    {.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &target.compute_value}, UINT64_MAX));
-                if (target.release_value) {
-                    Check(instance.GetDevice().waitSemaphores(
-                        {.semaphoreCount = 1, .pSemaphores = &target.release_semaphore,
-                         .pValues = &target.release_value}, UINT64_MAX));
-                }
-            } else {
-                scheduler.Finish(); // synchronous encode and all its views are done
-            }
+        if (target.image && !slot_retired) {
+            scheduler.Finish(); // synchronous encode and all its views are done
         }
         const auto device = instance.GetDevice();
         target.view.reset();
         target.image = VideoCore::HostImage(device, instance.GetAllocator());
-        target.image.Create(Shared(vk::ImageCreateInfo{
+        const auto create_info = Shared(vk::ImageCreateInfo{
             // The presenter may view it as sRGB (as it views the display buffer).
             .flags = vk::ImageCreateFlagBits::eMutableFormat |
                      vk::ImageCreateFlagBits::eExtendedUsage,
@@ -770,17 +795,28 @@ void FrameGeneration::EnsureTarget(Target& target) {
             .tiling = vk::ImageTiling::eOptimal,
             .usage = ColorUsage,
             .initialLayout = vk::ImageLayout::eUndefined,
-        }));
-        target.view = Check<"create a frame generation view">(device.createImageViewUnique({
+        });
+        if (slot_retired && using_dlss_queue) {
+            if (target.image.TryCreate(create_info) != vk::Result::eSuccess) return false;
+        } else {
+            target.image.Create(create_info);
+        }
+        auto view = device.createImageViewUnique({
             .image = vk::Image(target.image),
             .viewType = vk::ImageViewType::e2D,
             .format = scene.color_format,
             .subresourceRange = ColorRange,
-        }));
+        });
+        if (slot_retired && using_dlss_queue && view.result != vk::Result::eSuccess) {
+            target.image.Destroy();
+            return false;
+        }
+        target.view = Check<"create a frame generation view">(std::move(view));
         target.format = scene.color_format;
         target.width = scene.width;
         target.height = scene.height;
     }
+    return true;
 }
 
 vk::ImageView FrameGeneration::ColorView(vk::Image image, vk::Format format) {
@@ -814,8 +850,11 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
     }
     scene_captured = false;
     const int requested = BbSettings::Get().frame_generation_multiplier.load(std::memory_order_relaxed);
+    const bool wants_direct = direct_profile && requested > 2;
+    const bool wants_queue = dlss_queue && dlss_async_failed_multiplier != requested &&
+                             (wants_direct || requested == 2);
     if (Provider() != provider || (provider == BbSettings::FrameGenDlss &&
-                                  using_direct != (direct_profile && requested > 2))) {
+                                  (using_direct != wants_direct || using_dlss_queue != wants_queue))) {
         reset_next = true;
         return; // changed between capture and display
     }
@@ -855,15 +894,16 @@ void FrameGeneration::Interpolate(vk::Image color, VAddr display) {
         cascade_history.reset();
         reset = true;
     }
-    if (async && provider == BbSettings::FrameGenFsr3) {
+    if (UsesAsync(provider)) {
         if (!reset) ++stat_ready;
-        InterpolateAsync(color, display, id, reset);
+        InterpolateAsync(color, display, id, reset, count);
         return;
     }
     for (u32 i = 0; i < count; ++i) EnsureTarget(targets[i]);
     {
         std::scoped_lock lock{targets_mutex};
         ready_display = reset ? 0 : display;
+        ready_async = false;
         for (u32 i = 0; i < MaxGenerated; ++i) {
             Target& target = targets[i];
             // Ready as recorded (the presenter's encode comes later in the same stream). The
@@ -1026,20 +1066,76 @@ void FrameGeneration::RecordFsr(vk::Image color, u64 id, bool reset, Target& tar
     scheduler.Record([this, job](vk::CommandBuffer cmdbuf) mutable { RecordJob(cmdbuf, job); });
 }
 
-void FrameGeneration::InterpolateAsync(vk::Image color, VAddr display, u64 id, bool reset) {
+bool FrameGeneration::EnsureAsyncTargets(AsyncSlot& slot, u32 count) {
+    const auto& first = slot.phases.front();
+    const bool resize = slot.count != count || first.format != scene.color_format ||
+                        first.width != scene.width || first.height != scene.height;
+    if (!resize) return true;
+    const auto device = instance.GetDevice();
+    const vk::Semaphore completion = *compute_semaphore;
+    if (slot.write_value) {
+        Check(device.waitSemaphores({.semaphoreCount = 1, .pSemaphores = &completion,
+                                     .pValues = &slot.write_value}, UINT64_MAX));
+    }
+    if (slot.read_value) {
+        Check(device.waitSemaphores({.semaphoreCount = 1, .pSemaphores = &slot.reader,
+                                     .pValues = &slot.read_value}, UINT64_MAX));
+    }
+    for (u32 phase = 0; phase < count; ++phase) {
+        if (!EnsureTarget(slot.phases[phase], true)) {
+            for (auto& target : slot.phases) {
+                target.view.reset();
+                target.image.Destroy();
+            }
+            slot.count = 0;
+            slot.reader = nullptr;
+            slot.read_value = 0;
+            return false;
+        }
+    }
+    for (u32 phase = count; phase < slot.count; ++phase) {
+        slot.phases[phase].view.reset();
+        slot.phases[phase].image.Destroy();
+    }
+    slot.count = count;
+    slot.reader = nullptr;
+    slot.read_value = 0;
+    return true;
+}
+
+void FrameGeneration::TrimAsyncTargets(u32 keep) {
+    if (!dlss_queue) return;
+    const auto device = instance.GetDevice();
+    std::scoped_lock lock{targets_mutex};
+    // New borrowers can only see the source just published for the current display.
+    if (ready_display) return;
+    for (auto& slot : async_slots) {
+        if (slot.count <= keep || slot.borrowed) continue;
+        if (slot.write_value > Check(device.getSemaphoreCounterValue(*compute_semaphore))) continue;
+        if (slot.read_value > 0 && slot.read_value > Check(device.getSemaphoreCounterValue(slot.reader))) continue;
+        for (u32 phase = keep; phase < slot.count; ++phase) {
+            slot.phases[phase].view.reset();
+            slot.phases[phase].image.Destroy();
+        }
+        slot.count = keep;
+    }
+}
+
+void FrameGeneration::InterpolateAsync(vk::Image color, VAddr display, u64 id, bool reset, u32 count) {
     Inputs& in = In();
+    const bool dlss = using_dlss_queue;
     // Copies of the frame and its motion vectors (both reused by the next frame), in this set.
-    const auto ensure = [&](VideoCore::HostImage& image, vk::Format format, u32 w, u32 h,
-                            vk::ImageUsageFlags usage, vk::ImageCreateFlags flags) {
+    const auto ensure = [&](VideoCore::HostImage& image, vk::UniqueImageView& view, vk::Format format,
+                            u32 w, u32 h, vk::ImageUsageFlags usage) {
         if (image && image.image_ci.format == format && image.image_ci.extent.width == w &&
             image.image_ci.extent.height == h) {
-            return;
+            return true;
         }
         WaitAsyncIdle();
         scheduler.Finish();
+        view.reset();
         image = VideoCore::HostImage(instance.GetDevice(), instance.GetAllocator());
-        image.Create(Shared(vk::ImageCreateInfo{
-            .flags = flags,
+        const auto info = Shared(vk::ImageCreateInfo{
             .imageType = vk::ImageType::e2D,
             .format = format,
             .extent = {w, h, 1},
@@ -1049,35 +1145,64 @@ void FrameGeneration::InterpolateAsync(vk::Image color, VAddr display, u64 id, b
             .tiling = vk::ImageTiling::eOptimal,
             .usage = usage,
             .initialLayout = vk::ImageLayout::eUndefined,
-        }));
+        });
+        if (!dlss) {
+            image.Create(info);
+            return true;
+        }
+        if (image.TryCreate(info) != vk::Result::eSuccess) return false;
+        auto created_view = instance.GetDevice().createImageViewUnique({
+            .image = vk::Image(image),
+            .viewType = vk::ImageViewType::e2D,
+            .format = format,
+            .subresourceRange = ColorRange,
+        });
+        if (created_view.result != vk::Result::eSuccess) {
+            image.Destroy();
+            return false;
+        }
+        view = std::move(created_view.value);
+        return true;
     };
-    ensure(in.color_copy, scene.color_format, scene.width, scene.height,
-           ColorUsage | vk::ImageUsageFlagBits::eColorAttachment, {});
-    ensure(in.motion_copy, vk::Format::eR16G16Sfloat, scene.render_width, scene.render_height,
-           vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
-               vk::ImageUsageFlagBits::eTransferDst,
-           {});
-    Target* target = nullptr;
+    const auto ensure_inputs = [&] {
+        return ensure(in.color_copy, in.color_copy_view, scene.color_format, scene.width, scene.height,
+                      ColorUsage | vk::ImageUsageFlagBits::eColorAttachment) &&
+               ensure(in.motion_copy, in.motion_copy_view, vk::Format::eR16G16Sfloat,
+                      scene.render_width, scene.render_height,
+                      vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled |
+                          vk::ImageUsageFlagBits::eTransferDst);
+    };
+    AsyncSlot* batch = nullptr;
     {
         std::scoped_lock lock{targets_mutex};
         ready_display = 0;
-        for (u32 i = 0; i < async_targets.size(); ++i) {
-            ready_async_slot = next_target++ % async_targets.size();
-            auto& candidate = async_targets[ready_async_slot];
-            if (candidate.handed == candidate.released) {
-                target = &candidate;
+        for (u32 i = 0; i < async_slots.size(); ++i) {
+            ready_async_slot = next_target++ % async_slots.size();
+            auto& candidate = async_slots[ready_async_slot];
+            if (!candidate.borrowed) {
+                batch = &candidate;
                 break;
             }
         }
     }
-    if (!target) {
-        reset_next = true; // all outputs are still lent out; the real frame can proceed
+    if (!batch) {
+        reset_next = true;
         return;
     }
-    EnsureTarget(*target);
-    Job job = BuildFsr(vk::Image(in.color_copy), vk::Image(in.motion_copy), id, reset, *target);
-    job.reader_semaphore = target->release_semaphore;
-    job.reader_value = target->release_value;
+    if (dlss) TrimAsyncTargets(count);
+    if (!ensure_inputs() || !EnsureAsyncTargets(*batch, count)) {
+        reset_next = true;
+        if (dlss) {
+            dlss_async_failed_multiplier = int(count) + 1;
+            std::printf("DLSS-G async %uX images could not be allocated; returning to the draw queue.\n",
+                        count + 1);
+        }
+        return;
+    }
+    Job job = dlss ? Job{} : BuildFsr(vk::Image(in.color_copy), vk::Image(in.motion_copy), id, reset,
+                                    batch->phases.front());
+    job.reader_semaphore = batch->reader;
+    job.reader_value = batch->read_value;
     scheduler.EndRendering();
     scheduler.Record([color, motion = scene.motion, color_copy = vk::Image(in.color_copy),
                       motion_copy = vk::Image(in.motion_copy), w = scene.width, h = scene.height,
@@ -1102,29 +1227,102 @@ void FrameGeneration::InterpolateAsync(vk::Image color, VAddr display, u64 id, b
         copy(color, color_copy, w, h);
         copy(motion, motion_copy, rw, rh);
     });
-    // The frame goes out now; the interpolation waits for it on the compute queue.
     job.graphics_tick = scheduler.CurrentTick();
-    scheduler.Flush();
-    {
-        std::scoped_lock lock{job_mutex};
-        job.value = ++compute_issued;
-        in.compute_value = job.value;
-        jobs.push_back(job);
+    job.value = compute_issued + 1;
+    vk::CommandBuffer command;
+    bool generated = !reset;
+    if (dlss) {
+        // Keep all NGX host calls on the existing draw-recording path. Drain prior recording
+        // before evaluating FG, since the SDK does not permit concurrent SR and FG API calls.
+        scheduler.CommandBuffer();
+        if (stock_upload_tick) {
+            const vk::Semaphore timeline = *compute_semaphore;
+            Check(instance.GetDevice().waitSemaphores(
+                {.semaphoreCount = 1, .pSemaphores = &timeline, .pValues = &stock_upload_tick}, UINT64_MAX));
+            stock_upload_tick = 0;
+        }
+        if (!using_direct && dlss_create_pending) {
+            stock_upload_tick = job.value;
+            std::puts("Frame generation: recording stock DLSS 2x on the FG queue");
+        }
+        command = BeginAsyncJob(job.value);
+        // The previous FG submission on this queue wrote the feature's history.
+        const vk::MemoryBarrier2 history{
+            .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite};
+        command.pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &history});
+        generated = RecordDlss(color, reset, count, false, {}, {}, {},
+                               std::span(batch->phases).first(count), command, job.value) && !reset;
+        Check(command.end());
     }
-    job_cv.notify_all();
+    scheduler.Flush();
+    if (dlss) {
+        SubmitAsyncJob(dlss_queue, command, job);
+        compute_issued = job.value;
+        in.compute_value = job.value;
+    } else {
+        {
+            std::scoped_lock lock{job_mutex};
+            compute_issued = job.value;
+            in.compute_value = job.value;
+            jobs.push_back(job);
+        }
+        job_cv.notify_all();
+    }
     {
         std::scoped_lock lock{targets_mutex};
-        target->frame = id;
-        target->compute_value = job.value;
-        ready_display = reset ? 0 : display;
+        batch->frame = id;
+        batch->write_value = job.value;
+        batch->reader = nullptr;
+        batch->read_value = 0;
+        ready_display = generated ? display : 0;
+        ready_async = true;
     }
+}
+
+vk::CommandBuffer FrameGeneration::BeginAsyncJob(u64 value) {
+    const vk::CommandBuffer command = compute_cmdbufs[value % compute_cmdbufs.size()];
+    if (value > compute_cmdbufs.size()) {
+        const vk::Semaphore timeline = *compute_semaphore;
+        const u64 retired = value - compute_cmdbufs.size();
+        Check(instance.GetDevice().waitSemaphores(
+            {.semaphoreCount = 1, .pSemaphores = &timeline, .pValues = &retired}, UINT64_MAX));
+    }
+    Check(command.reset());
+    Check(command.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
+    return command;
+}
+
+void FrameGeneration::SubmitAsyncJob(vk::Queue queue, vk::CommandBuffer command, const Job& job) {
+    // The frame's submission first in its queue (a timeline wait may come before its signal,
+    // but not on every driver path).
+    scheduler.WaitSubmitted(job.graphics_tick);
+    std::array<vk::SemaphoreSubmitInfo, 2> waits{{
+        {.semaphore = scheduler.GetWorkSemaphore()->Handle(), .value = job.graphics_tick,
+         .stageMask = vk::PipelineStageFlagBits2::eAllCommands},
+        {.semaphore = job.reader_semaphore, .value = job.reader_value,
+         .stageMask = vk::PipelineStageFlagBits2::eAllCommands},
+    }};
+    const vk::SemaphoreSubmitInfo signal{
+        .semaphore = *compute_semaphore, .value = job.value,
+        .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
+    const vk::CommandBufferSubmitInfo cmd_info{.commandBuffer = command};
+    const vk::SubmitInfo2 submit{
+        .waitSemaphoreInfoCount = job.reader_semaphore ? 2u : 1u,
+        .pWaitSemaphoreInfos = waits.data(),
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &cmd_info,
+        .signalSemaphoreInfoCount = 1,
+        .pSignalSemaphoreInfos = &signal,
+    };
+    std::scoped_lock lock{instance.AsyncComputeMutex(), Scheduler::submit_mutex};
+    Check<"submit the frame generation">(queue.submit2(submit));
 }
 
 void FrameGeneration::WorkerLoop(std::stop_token stop) {
     Common::SetCurrentThreadName("bb:FrameGen");
-    const auto device = instance.GetDevice();
-    const vk::Semaphore compute = *compute_semaphore;
-    const vk::Semaphore graphics = scheduler.GetWorkSemaphore()->Handle();
     while (true) {
         Job job;
         {
@@ -1135,54 +1333,20 @@ void FrameGeneration::WorkerLoop(std::stop_token stop) {
             job = jobs.front();
             jobs.pop_front();
         }
-        // The command buffer of three jobs ago is done with.
-        const vk::CommandBuffer cmdbuf = compute_cmdbufs[job.value % compute_cmdbufs.size()];
-        if (job.value > compute_cmdbufs.size()) {
-            const u64 done = job.value - compute_cmdbufs.size();
-            (void)device.waitSemaphores({.semaphoreCount = 1, .pSemaphores = &compute, .pValues = &done},
-                                        UINT64_MAX);
-        }
-        Check(cmdbuf.reset());
-        Check(cmdbuf.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit}));
-        RecordJob(cmdbuf, job);
-        Check(cmdbuf.end());
-        // The frame's submission first in its queue (a timeline wait may come before its signal,
-        // but not on every driver path).
-        scheduler.WaitSubmitted(job.graphics_tick);
-        std::array<vk::SemaphoreSubmitInfo, 2> waits{{
-            {.semaphore = graphics, .value = job.graphics_tick,
-             .stageMask = vk::PipelineStageFlagBits2::eAllCommands},
-            {.semaphore = job.reader_semaphore, .value = job.reader_value,
-             .stageMask = vk::PipelineStageFlagBits2::eAllCommands},
-        }};
-        const vk::SemaphoreSubmitInfo signal{
-            .semaphore = compute, .value = job.value,
-            .stageMask = vk::PipelineStageFlagBits2::eAllCommands};
-        const vk::CommandBufferSubmitInfo cmd_info{.commandBuffer = cmdbuf};
-        const vk::SubmitInfo2 submit{
-            .waitSemaphoreInfoCount = job.reader_semaphore ? 2u : 1u,
-            .pWaitSemaphoreInfos = waits.data(),
-            .commandBufferInfoCount = 1,
-            .pCommandBufferInfos = &cmd_info,
-            .signalSemaphoreInfoCount = 1,
-            .pSignalSemaphoreInfos = &signal,
-        };
-        {
-            std::scoped_lock lock{instance.AsyncComputeMutex(), Scheduler::submit_mutex};
-            Check<"submit the frame generation">(instance.GetAsyncComputeQueue().submit2(submit));
-        }
+        const auto command = BeginAsyncJob(job.value);
+        RecordJob(command, job);
+        Check(command.end());
+        SubmitAsyncJob(instance.GetAsyncComputeQueue(), command, job);
     }
 }
 
-void FrameGeneration::ReleaseOutput(u32 target, u64 frame, vk::Semaphore semaphore, u64 value) {
+void FrameGeneration::ReleaseOutputs(u32 target, u64 frame, vk::Semaphore semaphore, u64 value) {
     std::scoped_lock lock{targets_mutex};
-    Target& slot = async_targets.at(target);
-    if (slot.handed != frame || slot.released == frame) return;
-    slot.released = frame;
-    if (value) {
-        slot.release_semaphore = semaphore;
-        slot.release_value = value;
-    }
+    auto& slot = async_slots.at(target);
+    if (slot.frame != frame || !slot.borrowed) return;
+    slot.borrowed = false;
+    slot.reader = semaphore;
+    slot.read_value = value;
 }
 
 void FrameGeneration::EnsureDlssOverlayPipelines(bool need_guides) {
@@ -1432,20 +1596,22 @@ void FrameGeneration::RecordDlssCascade(
 }
 
 #ifdef BB_NATIVE_DLSSG
-void FrameGeneration::RecordDirect(const Dlss::FrameGenFrame& frame,
-                                   std::span<const Dlss::Resource> outputs) {
+bool FrameGeneration::RecordDirect(const Dlss::FrameGenFrame& frame,
+                                   std::span<const Dlss::Resource> outputs,
+                                   vk::CommandBuffer async_command, u64 async_tick) {
     if (outputs.size() == 5) BbTimeline::Note(BbTimeline::DirectSixBegin, 0, scene_id);
-    const auto discard = [this] {
+    const auto discard = [this, async_command] {
+        if (async_command) return;
         std::scoped_lock lock{targets_mutex};
         for (auto& target : targets) target.ready = false;
     };
     const auto& desc = *dlss_desc;
     static const bool split_wanted = bb_env_on("BB_DLSSG_FIRST_PHASE");
-    const bool want_first = split_wanted && outputs.size() == 5 &&
+    const bool want_first = !async_command && split_wanted && outputs.size() == 5 &&
                             instance.GetGraphicsQueue() != instance.GetPresentQueue();
     if (want_first && frame.hudless.image) EnsureTarget(split_color);
     scheduler.EndRendering();
-    const auto cmd = scheduler.CommandBuffer();
+    const auto cmd = async_command ? async_command : scheduler.CommandBuffer();
     std::string error;
     auto failed = [&] {
         std::printf("DLSS-G direct: %s. Disabling direct multipliers for this session.\n", error.c_str());
@@ -1460,16 +1626,18 @@ void FrameGeneration::RecordDirect(const Dlss::FrameGenFrame& frame,
         if (!direct_core->initialize(instance.GetAllocator(), size,
                                      direct_model, error, direct_lite)) {
             failed();
-            return;
+            return false;
         }
         direct_core->record_initialize(cmd);
-        direct_upload_tick = scheduler.CurrentTick();
+        direct_upload_tick = async_command ? async_tick : scheduler.CurrentTick();
         const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
         BbTimeline::Note(BbTimeline::DirectFgInit, outputs.size(),
                          std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
         std::printf("DLSS-G direct: native %ux%u from %ux%u, one pair preparation, %zu phases, CPU init %.3f ms\n",
                     desc.width, desc.height, desc.render_width, desc.render_height, outputs.size(), elapsed.count());
-    } else if (direct_upload_tick && scheduler.IsFree(direct_upload_tick)) {
+    } else if (direct_upload_tick && (async_command
+                   ? Check(instance.GetDevice().getSemaphoreCounterValue(*compute_semaphore)) >= direct_upload_tick
+                   : scheduler.IsFree(direct_upload_tick))) {
         direct_core->release_upload();
         direct_upload_tick = 0;
     }
@@ -1509,15 +1677,15 @@ void FrameGeneration::RecordDirect(const Dlss::FrameGenFrame& frame,
     const auto result = direct_core->record(cmd, source, std::span(targets_out).first(outputs.size()), error, split);
     if (result == player_core::RecordResult::failed) {
         failed();
-        return;
+        return false;
     }
     if (result == player_core::RecordResult::seeded) {
         discard();
-        return;
+        return false;
     }
     if (!split) {
         FinishDirectImages(cmd, frame.backbuffer, frame.hudless, outputs);
-        return;
+        return true;
     }
     FinishDirectImages(cmd, frame.backbuffer, frame.hudless, outputs.first(1));
 
@@ -1534,6 +1702,7 @@ void FrameGeneration::RecordDirect(const Dlss::FrameGenFrame& frame,
         direct_core->finish_six(tail_cmd, source);
         FinishDirectImages(tail_cmd, saved_color, hudless, rest);
     };
+    return true;
 }
 
 void FrameGeneration::FinishDirectImages(vk::CommandBuffer cmd, const Dlss::Resource& color,
@@ -1561,14 +1730,18 @@ void FrameGeneration::FinishDirectTail() {
 #endif
 }
 
-void FrameGeneration::RecordDlss(vk::Image color, bool reset, u32 count, bool cascade,
+bool FrameGeneration::RecordDlss(vk::Image color, bool reset, u32 count, bool cascade,
                                  const CameraMatrices::Pose& midpoint,
                                  const std::array<float, 2>& midpoint_jitter,
-                                 const CameraMatrices::Pose& previous_pose) {
+                                 const CameraMatrices::Pose& previous_pose, std::span<Target> async_targets,
+                                 vk::CommandBuffer async_command, u64 async_tick) {
     const Dlss::FrameGenDesc desc = *dlss_desc;
     const bool create = dlss_create_pending;
     dlss_create_pending = false;
-    const vk::ImageView color_view_handle = ColorView(color, scene.color_format);
+    const auto render_motion = async_command ? vk::Image(In().motion_copy) : scene.motion;
+    const auto motion_view = async_command ? *In().motion_copy_view : scene.motion_view;
+    if (async_command) color = vk::Image(In().color_copy);
+    const auto color_view_handle = async_command ? *In().color_copy_view : ColorView(color, scene.color_format);
     // BB_DLSSG_HUDLESS=0: no hudless frame (diagnostics, as toggle bit 30).
     static const bool hudless_wanted = !bb_env_off("BB_DLSSG_HUDLESS");
     const bool with_hudless =
@@ -1583,7 +1756,7 @@ void FrameGeneration::RecordDlss(vk::Image color, bool reset, u32 count, bool ca
                                vk::ImageAspectFlagBits::eColor, scene.width, scene.height),
         .depth = resource(vk::Image(In().depth_copy), *In().depth_copy_view, scene.depth_format,
                           vk::ImageAspectFlagBits::eDepth, scene.render_width, scene.render_height),
-        .motion = resource(scene.motion, scene.motion_view, vk::Format::eR16G16Sfloat,
+        .motion = resource(render_motion, motion_view, vk::Format::eR16G16Sfloat,
                            vk::ImageAspectFlagBits::eColor, scene.render_width, scene.render_height),
         .output = {},
         .hudless = with_hudless ? resource(vk::Image(In().hudless), *In().hudless_view, scene.color_format,
@@ -1609,24 +1782,24 @@ void FrameGeneration::RecordDlss(vk::Image color, bool reset, u32 count, bool ca
     };
     std::array<Dlss::Resource, MaxGenerated> outputs{};
     for (u32 i = 0; i < count; ++i) {
-        outputs[i] = resource(vk::Image(targets[i].image), *targets[i].view, scene.color_format,
+        const auto& target = async_command ? async_targets[i] : targets[i];
+        outputs[i] = resource(vk::Image(target.image), *target.view, scene.color_format,
                               vk::ImageAspectFlagBits::eColor, scene.width, scene.height);
     }
 #ifdef BB_NATIVE_DLSSG
     if (using_direct) {
-        RecordDirect(frame, std::span(outputs).first(count));
-        return;
+        return RecordDirect(frame, std::span(outputs).first(count), async_command, async_tick);
     }
 #endif
     if (cascade) {
         RecordDlssCascade(desc, create, frame, outputs, midpoint, midpoint_jitter, previous_pose);
-        return;
+        return true;
     }
     const vk::Image hudless_image = with_hudless ? vk::Image(In().hudless) : vk::Image{};
 
     scheduler.EndRendering();
     auto record = [this, desc, create, frame, outputs, count, color, hudless_image,
-                      depth = vk::Image(In().depth_copy), motion = scene.motion, w = scene.width,
+                      depth = vk::Image(In().depth_copy), motion = render_motion, w = scene.width,
                       h = scene.height](vk::CommandBuffer cmdbuf) mutable {
         const auto all = vk::PipelineStageFlagBits2::eAllCommands;
         const auto read = vk::AccessFlagBits2::eShaderRead;
@@ -1694,12 +1867,16 @@ void FrameGeneration::RecordDlss(vk::Image color, bool reset, u32 count, bool ca
                 CopyFrame(cmdbuf, color, outputs[i].image, w, h);
             }
         }
+        return ok;
     };
-    if (cascade_supported) {
+    if (async_command) {
+        return record(async_command);
+    } else if (cascade_supported) {
         record(scheduler.CommandBuffer());
     } else {
         scheduler.Record(std::move(record));
     }
+    return true;
 }
 
 u32 FrameGeneration::TakeOutputs(VAddr display, std::array<Output, MaxGenerated>& out) {
@@ -1713,21 +1890,26 @@ u32 FrameGeneration::TakeOutputs(VAddr display, std::array<Output, MaxGenerated>
         return 0;
     }
     ready_display = 0;
-    if (async && provider == BbSettings::FrameGenFsr3) {
-        auto& target = async_targets[ready_async_slot];
-        target.handed = target.frame;
-        out[0] = {vk::Image(target.image), *target.view, target.format, target.width, target.height, target.frame};
-        out[0].wait_semaphore = *compute_semaphore;
-        out[0].wait_value = target.compute_value;
-        out[0].target = ready_async_slot;
+    if (ready_async) {
+        auto& slot = async_slots[ready_async_slot];
+        slot.borrowed = true;
         std::scoped_lock lut_lock{lut_mutex};
-        if (lut_frame == BbStats::frame_number.load(std::memory_order_relaxed)) {
-            out[0].lut_view = lut_view;
-            out[0].lut_sampler = lut_sampler;
-            out[0].lut_layout = lut_layout;
+        const bool with_lut = lut_frame == BbStats::frame_number.load(std::memory_order_relaxed);
+        for (u32 phase = 0; phase < slot.count; ++phase) {
+            const auto& t = slot.phases[phase];
+            auto& output = out[phase];
+            output = {vk::Image(t.image), *t.view, t.format, t.width, t.height, slot.frame};
+            output.wait_semaphore = *compute_semaphore;
+            output.wait_value = slot.write_value;
+            output.target = ready_async_slot;
+            if (with_lut) {
+                output.lut_view = lut_view;
+                output.lut_sampler = lut_sampler;
+                output.lut_layout = lut_layout;
+            }
         }
         ++stat_taken;
-        return 1;
+        return slot.count;
     }
     u32 count = 0;
     for (u32 i = 0; i < MaxGenerated; ++i) {
@@ -1813,6 +1995,85 @@ void FrameGeneration::ApplyDisplayLut(const Output& output) {
     });
 }
 
+bool FrameGeneration::CaptureDisplayLut(LutSnapshot& snapshot, std::span<Output> outputs) {
+    const auto& first = outputs.front();
+    static const bool off = bb_env_off("BB_FG_LUT");
+    if (!using_dlss_queue || off || !first.lut_view || !first.lut_sampler) {
+        return true;
+    }
+    const auto device = instance.GetDevice();
+    constexpr vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 3};
+    const bool initialized = bool(snapshot.view);
+    if (!initialized) {
+        snapshot.image = VideoCore::HostImage(device, instance.GetAllocator());
+        constexpr vk::Format format = vk::Format::eR32Sfloat;
+        const auto result = snapshot.image.TryCreate({
+            .imageType = vk::ImageType::e1D,
+            .format = format,
+            .extent = {256, 1, 1},
+            .mipLevels = 1,
+            .arrayLayers = 3,
+            .samples = vk::SampleCountFlagBits::e1,
+            .tiling = vk::ImageTiling::eOptimal,
+            .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eSampled,
+            .initialLayout = vk::ImageLayout::eUndefined,
+        });
+        if (result != vk::Result::eSuccess) return false;
+        auto view = device.createImageViewUnique({
+            .image = vk::Image(snapshot.image),
+            .viewType = vk::ImageViewType::e1DArray,
+            .format = format,
+            .subresourceRange = range,
+        });
+        if (view.result != vk::Result::eSuccess) {
+            snapshot.image.Destroy();
+            return false;
+        }
+        snapshot.view = std::move(view.value);
+    }
+    if (!lut_snapshot_pipeline) {
+        if (!EnsureLutPipeline()) return false;
+        const auto module = CompileSPV(FG_LUT_SNAPSHOT_COMP, device);
+        lut_snapshot_pipeline = Check(device.createComputePipelineUnique(
+            {}, vk::ComputePipelineCreateInfo{
+                    .stage = {.stage = vk::ShaderStageFlagBits::eCompute, .module = module, .pName = "main"},
+                    .layout = *lut_pipeline_layout}));
+        device.destroyShaderModule(module);
+        lut_snapshot_sampler = Check(device.createSamplerUnique({
+            .magFilter = vk::Filter::eNearest,
+            .minFilter = vk::Filter::eNearest,
+            .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+            .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+        }));
+    }
+    constexpr auto general = vk::ImageLayout::eGeneral;
+    scheduler.EndRendering();
+    scheduler.Record([this, image = vk::Image(snapshot.image), view = *snapshot.view,
+                      first, initialized, range](vk::CommandBuffer cmd) {
+        const vk::ImageMemoryBarrier2 writable{
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
+            .oldLayout = initialized ? general : vk::ImageLayout::eUndefined,
+            .newLayout = general,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = image,
+            .subresourceRange = range,
+        };
+        cmd.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &writable});
+        BindLut(cmd, *lut_snapshot_pipeline, view, first.lut_view, first.lut_sampler, first.lut_layout);
+        cmd.dispatch(4, 3, 1);
+        // The presenter waits for this draw tick before sampling the snapshot.
+    });
+    for (auto& output : outputs) {
+        output.lut_view = *snapshot.view;
+        output.lut_sampler = *lut_snapshot_sampler;
+        output.lut_layout = general;
+    }
+    return true;
+}
+
 void FrameGeneration::RecordDisplayLut(vk::CommandBuffer cmdbuf, const Output& output) {
     static const bool off = bb_env_off("BB_FG_LUT");
     if (off || !output.lut_view || !output.lut_sampler || !output.view || !EnsureLutPipeline()) {
@@ -1852,20 +2113,9 @@ bool FrameGeneration::EnsureLutPipeline() {
     return bool(lut_pipeline);
 }
 
-void FrameGeneration::RecordLut(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageView target,
-                                u32 w, u32 h, vk::ImageView view, vk::Sampler sampler,
-                                vk::ImageLayout layout) {
-    const vk::ImageMemoryBarrier2 before{
-        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
-        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
-        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
-        .oldLayout = vk::ImageLayout::eGeneral,
-        .newLayout = vk::ImageLayout::eGeneral,
-        .image = image,
-        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-    };
-    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &before});
+void FrameGeneration::BindLut(vk::CommandBuffer cmdbuf, vk::Pipeline pipeline,
+                              vk::ImageView target, vk::ImageView view, vk::Sampler sampler,
+                              vk::ImageLayout layout) {
     const vk::DescriptorImageInfo frame_info{.imageView = target, .imageLayout = vk::ImageLayout::eGeneral};
     // In the layout the game's display pass sampled it in (its descriptor's, noted with it):
     // read-only optimal was assumed, while the texture cache keeps many images General; AMD reads
@@ -1881,8 +2131,25 @@ void FrameGeneration::RecordLut(vk::CommandBuffer cmdbuf, vk::Image image, vk::I
         {.dstBinding = 2, .descriptorCount = 1, .descriptorType = vk::DescriptorType::eSampler,
          .pImageInfo = &sampler_info},
     }};
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *lut_pipeline);
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
     cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *lut_pipeline_layout, 0, writes);
+}
+
+void FrameGeneration::RecordLut(vk::CommandBuffer cmdbuf, vk::Image image, vk::ImageView target,
+                                u32 w, u32 h, vk::ImageView view, vk::Sampler sampler,
+                                vk::ImageLayout layout) {
+    const vk::ImageMemoryBarrier2 before{
+        .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+        .dstAccessMask = vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
+        .oldLayout = vk::ImageLayout::eGeneral,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .image = image,
+        .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+    };
+    cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &before});
+    BindLut(cmdbuf, *lut_pipeline, target, view, sampler, layout);
     cmdbuf.dispatch((w + 7) / 8, (h + 7) / 8, 1);
     const vk::ImageMemoryBarrier2 after{
         .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
