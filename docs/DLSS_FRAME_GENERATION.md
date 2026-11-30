@@ -119,6 +119,49 @@ motion-processing steps into its push kernel. The motion and depth calculations 
 texture dimensions, including the game's rounding at startup and during live preset
 changes. [CPU-only profile generators](../tools/dlssg_stage_probe/profile/README.md).
 
+### Stock DLSS-G and FSR 3.1 at 2x on RTX 4060 Laptop
+
+On player build `be123c6`, both FG backends used DLSS Quality (1280×720
+to 1920×1080), Reflex On, Immediate presentation and the same graphics
+queue. FSR asynchronous compute was off. The camera stayed in the clinic.
+The uncapped run used no GPU profiler. After warm-up, four consecutive
+five-second reporting intervals were counted per visit, in FSR–DLSS–DLSS–FSR
+order. The overlay's Render rate counts presenter images. Each pooled
+source rate below divides the sum of the real frame counts by elapsed time.
+
+| Setting | Real FPS, first / second visit | Pooled real FPS | Overlay Render/s | Mean time per real frame |
+| --- | ---: | ---: | ---: | ---: |
+| FSR 3.1 FG 2x | 67.88 / 68.04 | 67.96 | 135.94 | 14.71 ms |
+| Stock DLSS-G 2x | 58.93 / 60.03 | 59.48 | 118.95 | 16.81 ms |
+
+With FG off, the first 20-second window was still warming up (67.57 FPS).
+The last, warm 20.020 seconds yielded 1,652 real frames (82.52 FPS).
+The two 2x backends differed by 2.10 ms per real frame under these conditions.
+
+A separate diagnostic build placed four Vulkan all-commands timestamps on the
+same draw command buffer around FG input barriers, backend evaluation, and
+output barriers. Per-dispatch timestamps were disabled. Values below are
+means from the last two consecutive 300-frame blocks, shown separately.
+
+| 2x backend | Input barriers (ms) | Backend call (ms) | Output barriers (ms) | Source flip interval median / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| FSR 3.1 | 0.000 / 0.000 | 1.609 / 1.600 | 0.007 / 0.010 | 13.67 / 18.86 |
+| Stock DLSS-G | 0.033 / 0.034 | 3.194 / 3.578 | 0.010 / 0.010 | 16.57 / 25.39 |
+
+The timed backend calls were FSR Prepare + RecordDispatch and one NGX
+FrameGenEvaluate. Earlier shared scene capture and subsequent encoding and
+presentation are outside this interval. The 1.78 ms difference between mean
+backend times is the largest measured contributor to the 2.10 ms difference
+in the clean runs. GPU timings and clean throughput come from separate
+sessions, with the desktop compositor active. The measured DLSS colour-view
+cache miss occurred once at initialization. The presenter trace contained
+446 consecutive complete FSR groups and 383 DLSS groups, each with one
+generated and one real image. All 893 FSR and 768 DLSS vkQueuePresentKHR
+calls in their captured traces returned success. These are application
+presentation counts. The FG-off control trace had 472 consecutive real
+presents, no generated images, and a source flip interval of 13.18 ms
+median / 20.55 ms p95. Neither physical scanout nor image quality was measured.
+
 ### Backend changes and intermediate-frame lifetime
 
 Asynchronous FSR 3.1 (opt-in with `BB_FG_ASYNC=1`) lends images to the
