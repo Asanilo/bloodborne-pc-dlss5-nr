@@ -171,13 +171,15 @@ FrameGeneration::FrameGeneration(const Instance& instance_, Scheduler& scheduler
         VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(instance.GetDevice(), "vkCmdCuLaunchKernelNVX") &&
         VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(instance.GetDevice(), "vkGetImageViewHandle64NVX") &&
         instance.GetPhysicalDevice().getFeatures().shaderStorageImageWriteWithoutFormat) {
-        direct_model = Dlss::DirectModelPath();
+        direct_lite = bb_env_on("BB_DLSSG_LITE");
+        direct_model = Dlss::DirectModelPath(direct_lite);
         direct_enabled = !direct_model.empty();
     }
 #endif
     settings.dlssg_max_multiplier = direct_enabled ? int(MaxGenerated + 1) : dlss_max_count + 1;
     if (direct_enabled) {
-        std::puts("Frame generation: independent native Ada DLSS-G enabled for 3x-6x (SDK 310.9.1)");
+        std::printf("Frame generation: independent native Ada DLSS-G enabled for 3x-6x (%s)\n",
+                    direct_lite ? "Lite, SDK 310.9.16" : "SDK 310.9.1");
     }
     settings.dlssg_problem = dlss_max_count > 0 ? nullptr : dlss_problem.c_str();
 #ifndef _WIN32
@@ -541,7 +543,7 @@ bool FrameGeneration::EnsureDlss(u32 render_width, u32 render_height, u32 width,
 #ifdef BB_NATIVE_DLSSG
     direct_profile = direct_enabled && format == vk::Format::eR8G8B8A8Unorm &&
         depth_format == vk::Format::eD32SfloatS8Uint &&
-        player_core::supports_dimensions({width, height, render_width, render_height});
+        player_core::supports_dimensions({width, height, render_width, render_height}, direct_lite);
 #endif
     BbSettings::Get().dlssg_max_multiplier = direct_profile ? int(MaxGenerated + 1) : dlss_max_count + 1;
     const int multiplier = BbSettings::Get().frame_generation_multiplier.load(std::memory_order_relaxed);
@@ -1456,7 +1458,7 @@ void FrameGeneration::RecordDirect(const Dlss::FrameGenFrame& frame,
         direct_core = std::make_unique<player_core::Core>();
         const player_core::Dimensions size{desc.width, desc.height, desc.render_width, desc.render_height};
         if (!direct_core->initialize(instance.GetAllocator(), size,
-                                     direct_model, error)) {
+                                     direct_model, error, direct_lite)) {
             failed();
             return;
         }
@@ -1647,7 +1649,7 @@ void FrameGeneration::RecordDlss(vk::Image color, bool reset, u32 count, bool ca
         static const bool prefill = !bb_env_off("BB_DLSSG_PREFILL");
         for (u32 i = 0; i < count; ++i) {
             if (prefill) {
-                CopyFrame(cmdbuf, color, outputs[i].image, w, h);
+                CopyFrame(cmdbuf, color, outputs[i].image, w, h, vk::ImageLayout::eUndefined);
                 ImageBarrier(cmdbuf, outputs[i].image, all, vk::AccessFlagBits2::eMemoryRead,
                              compute, vk::AccessFlagBits2::eShaderStorageWrite);
             } else {

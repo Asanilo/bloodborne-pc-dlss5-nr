@@ -14,7 +14,7 @@ struct Dimensions {
     uint32_t width, height, render_width, render_height;
 };
 
-bool supports_dimensions(Dimensions dimensions) noexcept;
+bool supports_dimensions(Dimensions dimensions, bool lite = false) noexcept;
 
 struct Image {
     VkImage image{};
@@ -49,7 +49,7 @@ public:
 
     // The caller owns the BDA-enabled allocator and NVX device for the lifetime of this core.
     bool initialize(VmaAllocator allocator, Dimensions dimensions,
-                    const std::filesystem::path &sdk_library, std::string &error);
+                    const std::filesystem::path &sdk_library, std::string &error, bool lite = false);
     void record_initialize(VkCommandBuffer command);
     // Upload resources can be released when the caller's initialization fence signals.
     void release_upload() noexcept;

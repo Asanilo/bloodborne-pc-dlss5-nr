@@ -29,3 +29,9 @@ From this directory, verify the checked-in C++ table on the CPU:
 python3 emit_geometry.py extent_geometry.json.gz ../../../gpu/upscale/native_mfg/profile1080.generated.hpp \
     --check ../../../gpu/upscale/native_mfg/extent_geometry.generated.hpp
 ```
+
+For the Linux 310.9.16 Lite variant, `rebuild.py "$DLSSG_SDK_LIBRARY" --lite`
+uses the captured Lite contract and generates `profile_lite1080.generated.hpp`.
+Run `emit_geometry.py extent_lite_geometry.json.gz PROFILE --lite --check HEADER`
+with that profile and `extent_lite_geometry.generated.hpp` to verify the
+36-output layout. The 310.9.1 full model uses the commands above.

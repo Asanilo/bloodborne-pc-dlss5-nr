@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rebuild the fixed DLSS-G 310.9.1 1080p Quality numerical profile."""
+"""Rebuild the fixed DLSS-G 1080p Quality numerical profiles."""
 import argparse
 from collections import defaultdict
 from contextlib import redirect_stdout
@@ -15,6 +15,9 @@ import sys
 LIBRARY_SHA = "aef4c911831b0381a6afa0164b743138e8571822646b6a4226e810a035ad678e"
 CONTRACT_SHA = "878b92d2f4acbb968f8740733622025401627cacacc4827ad2ddb4558dab22d5"
 PROFILE_SHA = "91756ce85e95b6dc17e90e490c4658f27a46725801a70beb4e285f23a6133cf3"
+LITE_LIBRARY_SHA = "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7"
+LITE_CONTRACT_SHA = "dde151774e8093f952d254e16fc8ccdce7bc348088be27b4069ff73ee86b132b"
+LITE_PROFILE_SHA = "97b9a772b4d3c6ca595d776b46d5c4a33eefbc4fc599b486b5998eaa5ba289cc"
 HEADER = b"\x7fELF\x02\x01\x01\x33\x07"
 PREPARE_COUNT, PHASE_COUNT = 42, 35
 PHASE_OFFSETS = {"Kernel_EstimateIntermMvecsScatter": 32, "k_initial_merge": 40, "k_central_block": 64}
@@ -31,9 +34,9 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def read_sdk(path):
+def read_sdk(path, expected=LIBRARY_SHA):
     data = path.read_bytes()
-    require(digest(data) == LIBRARY_SHA, "expected pinned Linux SDK 310.9.1 release library")
+    require(digest(data) == expected, "expected the pinned Linux SDK release library")
     return data
 
 
@@ -109,7 +112,7 @@ def scalar(kind, value):
     return size, parsed
 
 
-def dispatch(row, program, tensors, buffers, used, textures):
+def dispatch(row, program, tensors, buffers, used, textures, phase_offsets=PHASE_OFFSETS):
     size = int(row["size"])
     require(size == program["arg_bytes"], f"incorrect argument extent for {row['name']}")
     occupied = set()
@@ -139,7 +142,7 @@ def dispatch(row, program, tensors, buffers, used, textures):
         else:
             length, bits = scalar(arg_type, value)
             kind = "scalar"
-            if offset == PHASE_OFFSETS.get(row["name"]):
+            if offset == phase_offsets.get(row["name"]):
                 require(arg_type == "f" and bits == 0x3F000000, "stock phase argument is not the 2X midpoint")
                 kind = "phase"
         region = set(range(offset, offset + length))
@@ -187,7 +190,7 @@ def movement(fields, buffers, used):
     return name, a, b, values
 
 
-def sections(frames, buffers, used):
+def sections(frames, buffers, used, phase_count=PHASE_COUNT):
     programs, copies = set(), {}
     sequences = {}
     phases = {}
@@ -215,7 +218,7 @@ def sections(frames, buffers, used):
                           "reset should end in a copy from the endpoint to the result")
             launches = launches[:-1]
         else:
-            require(len(launches) == PREPARE_COUNT + PHASE_COUNT
+            require(len(launches) == PREPARE_COUNT + phase_count
                           and launches[PREPARE_COUNT - 1]["name"] == "Kernel_DL1Net_Output"
                           and launches[PREPARE_COUNT]["name"] == "Kernel_EstimateIntermMvecsScatter",
                           "unexpected preparation and phase split")
@@ -235,11 +238,11 @@ def sections(frames, buffers, used):
     return copies, programs, calls, sequences, phases
 
 
-def preserve_pair_motion(phases, images, tensors, high_water):
+def preserve_pair_motion(phases, images, tensors, high_water, blend_kernel="Kernel_BlendCandidatesFused"):
     """Give blending weights their own image so later phases see the same motion."""
     scatter, weights, blend = phases[1][0][:3]
     require((scatter["name"], weights["name"], blend["name"]) ==
-                  ("Kernel_EstimateIntermMvecsScatter", "Kernel_WarpBlendingWeights", "Kernel_BlendCandidatesFused"),
+                  ("Kernel_EstimateIntermMvecsScatter", "Kernel_WarpBlendingWeights", blend_kernel),
                   "unexpected start of the numerical phase")
     motion_field, weight_out, weight_in = (identifier(row[field], "T")
                                            for row, field in ((scatter, "p8"), (weights, "p48"), (blend, "p40")))
@@ -334,7 +337,7 @@ def original_programs(blob, active, module_ranges):
     return programs
 
 
-def original_parameters(blob, layers, steady, copies, tensors, buffers):
+def original_parameters(blob, layers, steady, copies, tensors, buffers, weight_count=67):
     assets = {}
     for stage, name, cubin_sha, bindings in layers:
         call = steady[stage]
@@ -349,22 +352,27 @@ def original_parameters(blob, layers, steady, copies, tensors, buffers):
                     f"coefficient upload differs at stage {stage}")
             require(digest(memoryview(blob)[offset:offset + size]) == sha, f"SDK parameter mismatch at stage {stage}")
             add_unique(assets, destination, (offset, size, sha))
-    require(len(assets) == len(copies) == 67, "expected 67 original model uploads")
+    require(len(assets) == len(copies) == weight_count, f"expected {weight_count} original model uploads")
     return assets
 
 
-def render(blob, contract):
+def render(blob, contract, lite=False):
+    blend_kernel = "Kernel_BlendCandidatesFGLite" if lite else "Kernel_BlendCandidatesFused"
+    namespace = "stock_lite_1080p_quality" if lite else "stock_1080p_quality"
+    phase_count = 3 if lite else PHASE_COUNT
+    phase_offsets = {"Kernel_EstimateIntermMvecsScatter": 32, blend_kernel: 144} if lite else PHASE_OFFSETS
     frames = dict(enumerate(contract["frames"]))
     require(contract["version"] == 1 and
-            [sum(row[0] == "GRAPH" for row in events) for events in frames.values()] == [10, 77, 77],
+            [sum(row[0] == "GRAPH" for row in events) for events in frames.values()] ==
+            [10, PREPARE_COUNT + phase_count, PREPARE_COUNT + phase_count],
             "expected one reset and two steady synthetic source frames")
     buffers, images = ({int(key): value for key, value in contract["allocations"][kind].items()}
                         for kind in ("B", "I"))
     tensors = {int(key): value for key, value in contract["bindings"].items()}
     used = defaultdict(set)
-    copies, active, calls, sequences, phases = sections(frames, buffers, used)
-    preserve_pair_motion(phases, images, tensors, contract["high_water"])
-    assets = original_parameters(blob, contract["weights"], calls[2], copies, tensors, buffers)
+    copies, active, calls, sequences, phases = sections(frames, buffers, used, phase_count)
+    preserve_pair_motion(phases, images, tensors, contract["high_water"], blend_kernel)
+    assets = original_parameters(blob, contract["weights"], calls[2], copies, tensors, buffers, 17 if lite else 67)
     staging = {row[0] for row in copies.values()}
     used["B"].difference_update(staging)
     programs = original_programs(blob, active, contract["modules"])
@@ -379,7 +387,7 @@ def render(blob, contract):
         for row in launches:
             key = row["name"], row["sha"]
             size, grid, block, shared, fields, uses_images = dispatch(
-                row, programs[key][1], tensors, buffers, used, texture_ids)
+                row, programs[key][1], tensors, buffers, used, texture_ids, phase_offsets)
             if uses_images:
                 textured_programs.add(key)
             entry = program_ids[key], size, grid, block, shared, tuple(fields)
@@ -389,14 +397,18 @@ def render(blob, contract):
             references.append(dispatch_ids[entry])
         sequence_ids[name] = references, fills, clears
     require(not staging & used["B"], "model upload staging referenced by a numerical stage")
-    require(all(row["name"] not in PHASE_OFFSETS for frame in (1, 2) for row in sequences[frame][0]),
+    require(all(row["name"] not in phase_offsets for frame in (1, 2) for row in sequences[frame][0]),
             "an endpoint stage unexpectedly reads phase")
     actual = {images[im]["role"]: (*numbers(images[im]["extent"], 3)[:2], int(images[im]["fmt"]))
               for im in used["I"] if images[im]["role"] != "internal"}
     require(actual == APP_IMAGES, "external image formats or extents changed")
 
-    print("// Fixed stock DLSS-G numerical profile. Contains no SDK payload.")
-    print("namespace player_core::stock_1080p_quality {")
+    if lite:
+        print("// Stock DLSS-G 310.9.16 Lite Profile. Contains no SDK payload.")
+        print("// Stock typed capture SHA-256: " + contract["provenance"]["stock_capture_stdout_sha256"])
+    else:
+        print("// Fixed stock DLSS-G numerical profile. Contains no SDK payload.")
+    print(f"namespace player_core::{namespace} {{")
     emit_array("programs", "ProgramSpec", [
         cpp_array((json.dumps(name), cpp_source(programs[name, sha][0]),
                    str((name, sha) in textured_programs).lower())) for name, sha in programs
@@ -431,21 +443,26 @@ def render(blob, contract):
         print(f"constexpr Sequence {name}{{{name}_dispatches, {name}_fills, {name}_clears}};")
     print("constexpr Profile definition{programs, buffers, images, textures, dispatches, seed,")
     print("                             {pair_first, pair_second}, {phase_first, phase_second}};")
-    print("} // namespace player_core::stock_1080p_quality")
+    print(f"}} // namespace player_core::{namespace}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("sdk", type=Path, help="NVIDIA Linux x86-64 release libnvidia-ngx-dlssg.so.310.9.1")
+    parser.add_argument("sdk", type=Path, help="NVIDIA Linux x86-64 release libnvidia-ngx-dlssg.so")
+    parser.add_argument("--lite", action="store_true", help="rebuild the 310.9.16 Lite profile")
+    parser.add_argument("--contract", type=Path, help="override the location of the pinned JSON contract")
     args = parser.parse_args()
-    original = read_sdk(args.sdk)
-    contract = gzip.decompress(Path(__file__).with_name("contract1080.json.gz").read_bytes())
-    require(digest(contract) == CONTRACT_SHA, "synthetic numerical contract identity changed")
+    original = read_sdk(args.sdk, LITE_LIBRARY_SHA if args.lite else LIBRARY_SHA)
+    basename = "contract_lite1080.json.gz" if args.lite else "contract1080.json.gz"
+    contract = gzip.decompress((args.contract or Path(__file__).with_name(basename)).read_bytes())
+    expected = LITE_CONTRACT_SHA if args.lite else CONTRACT_SHA
+    require(digest(contract) == expected, "synthetic numerical contract identity changed")
     output = io.StringIO()
     with redirect_stdout(output):
-        render(original, json.loads(contract))
+        render(original, json.loads(contract), args.lite)
     generated = output.getvalue().encode("ascii")
-    require(digest(generated) == PROFILE_SHA, "rebuilt profile is not the committed byte sequence")
+    require(digest(generated) == (LITE_PROFILE_SHA if args.lite else PROFILE_SHA),
+            "rebuilt profile is not the committed byte sequence")
     sys.stdout.buffer.write(generated)
 
 

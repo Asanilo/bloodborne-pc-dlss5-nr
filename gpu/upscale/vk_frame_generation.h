@@ -189,7 +189,7 @@ private:
     std::string direct_model;
     u64 direct_upload_tick{};
 #endif
-    bool direct_enabled{}, direct_profile{};
+    bool direct_enabled{}, direct_profile{}, direct_lite{};
     bool using_direct{}, last_direct_hudless{};
     u64 last_direct_source{}, last_direct_present{};
     void RecordDlssCascade(const Dlss::FrameGenDesc& desc, bool create, Dlss::FrameGenFrame frame,

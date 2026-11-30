@@ -23,6 +23,27 @@ profile use the stock multiplier available for the GPU. The tested FG
 library is the Linux x86-64 release `libnvidia-ngx-dlssg.so.310.9.1` (SHA-256
 `aef4c911831b0381a6afa0164b743138e8571822646b6a4226e810a035ad678e`).
 
+### Optional DLSS-G performance mode on Linux
+
+Set `BB_DLSSG_LITE=1` with the official Linux FG library
+`libnvidia-ngx-dlssg.so.310.9.16`. Keep the Super Resolution preset and the
+frame-generation multiplier at the settings you want. With stock 2x the bridge
+asks NGX for Lite candidate blending when it creates the feature. With
+`BB_DLSSG_DIRECT=1`, 3x–6x run the same Lite model at the selected fractions.
+For a Lite session, keep only the target FG library across NGX's search
+directories (the player's DLSS folder and the folder beside bb-probe). This
+avoids an older stock FG library at 2x while direct uses the pinned Lite
+library. The geometry table covers the same 36 output sizes as the full model. The creation parameter is documented in the
+[NVIDIA 310.9.16 SDK](https://github.com/NVIDIA/DLSS/blob/v310.9.16/include/nvsdk_ngx_defs_dlssg.h).
+
+At 1080p Quality on the RTX 4060 Laptop, the stock command stream confirmed
+`Kernel_BlendCandidatesFGLite`. The original and Lite schedules each prepare
+the pair once with 42 launches. Each subsequent output takes 35 launches in
+the original schedule and three in Lite. In the moving stripe fixture the direct
+midpoint matched the stock Lite RGBA readback including a camera change.
+Across all five multipliers the eleven distinct times yielded eleven distinct
+images in order, with a maximum measured centroid error of one output pixel.
+
 ### Resolution and preset changes
 
 The output table covers the 35 menu sizes up to 3840×2160 in pixel count, including
@@ -266,8 +287,7 @@ The two unmatched blobs were `Kernel_BlendCandidatesFused` and
 assumed to describe the new path. First obtain a genuine Lite 2x reference,
 identify its inputs, dispatch sequence and final RGB, then check the same
 pair at 3x and 6x. Compare source FPS, GPU time per pair, and motion crops
-of the hunter's weapon, coat, railings and HUD. The Lite path has yet to run
-in this player. [Linux SDK release](https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16)
+of the hunter's weapon, coat, railings and HUD. The verified Linux path is described above under optional performance mode. [Linux SDK release](https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16)
 
 **Manual player controls.** The player chooses a fixed 2x–6x multiplier
 and a separate quality preset. Keep automatic multiplier selection out of

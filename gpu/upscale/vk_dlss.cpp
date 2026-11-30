@@ -246,10 +246,10 @@ struct Dlss::Impl {
     }
 };
 
-std::string Dlss::DirectModelPath() {
+std::string Dlss::DirectModelPath(bool lite) {
 #ifdef __linux__
     for (const auto& dir : NgxDirectories()) {
-        const auto path = dir / "libnvidia-ngx-dlssg.so.310.9.1";
+        const auto path = dir / (lite ? "libnvidia-ngx-dlssg.so.310.9.16" : "libnvidia-ngx-dlssg.so.310.9.1");
         std::error_code ec;
         if (std::filesystem::is_regular_file(path, ec)) return path.string();
     }

@@ -1,6 +1,8 @@
 #include "profile.hpp"
 #include "profile1080.generated.hpp"
 #include "extent_geometry.generated.hpp"
+#include "profile_lite1080.generated.hpp"
+#include "extent_lite_geometry.generated.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -15,7 +17,27 @@
 namespace player_core {
 namespace {
 
-constexpr std::string_view sdk_sha = "aef4c911831b0381a6afa0164b743138e8571822646b6a4226e810a035ad678e";
+struct ModelProfile {
+    const Profile &profile;
+    std::string_view sdk_sha;
+    std::span<const extent_geometry::OutputGeometry> outputs;
+    std::span<const extent_geometry::BufferExtent> buffers;
+    std::span<const extent_geometry::ImageExtent> images;
+    std::span<const extent_geometry::DispatchGrid> grids;
+    std::span<const extent_geometry::DispatchArgument> arguments;
+};
+
+const ModelProfile &model_profile(bool lite) noexcept {
+    namespace full = extent_geometry;
+    namespace perf = lite_extent_geometry;
+    static constexpr ModelProfile original{
+        stock_1080p_quality::definition, "aef4c911831b0381a6afa0164b743138e8571822646b6a4226e810a035ad678e",
+        full::outputs, full::buffers, full::images, full::grids, full::arguments};
+    static constexpr ModelProfile lightweight{
+        stock_lite_1080p_quality::definition, "574839cae01c835de4d5845c36ca9cf75361f8160bd52397142c36a24e29e6f7",
+        perf::outputs, perf::buffers, perf::images, perf::grids, perf::arguments};
+    return lite ? lightweight : original;
+}
 constexpr VkImageSubresourceRange internal_range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 constexpr size_t max_outputs = 5, max_arguments = 240;
 static_assert(std::endian::native == std::endian::little);
@@ -44,7 +66,7 @@ std::span<const char> verified(std::span<const char> bytes, const Source &source
     return slice;
 }
 
-std::vector<char> sdk_bytes(const std::filesystem::path &path) {
+std::vector<char> sdk_bytes(const std::filesystem::path &path, std::string_view sdk_sha) {
     std::ifstream file(path, std::ios::ate | std::ios::binary);
     const auto size = file.tellg();
     need(size > 0 && size < 16 * 1024 * 1024, "unexpected official SDK size");
@@ -117,10 +139,10 @@ struct Prepared {
     Geometry geometry{};
 };
 
-const extent_geometry::OutputGeometry *output_geometry(Dimensions size) noexcept {
+const extent_geometry::OutputGeometry *output_geometry(Dimensions size, const ModelProfile &model) noexcept {
     if (!size.render_width || !size.render_height ||
         size.render_width > size.width || size.render_height > size.height) return nullptr;
-    for (const auto &output : extent_geometry::outputs)
+    for (const auto &output : model.outputs)
         if (output.width == size.width && output.height == size.height) return &output;
     return nullptr;
 }
@@ -130,7 +152,8 @@ const extent_geometry::OutputGeometry *output_geometry(Dimensions size) noexcept
 struct Core::Impl {
     VkDevice device{};
     VmaAllocator allocator;
-    static constexpr const Profile &profile = stock_1080p_quality::definition;
+    const ModelProfile &model;
+    const Profile &profile;
     Dimensions dimensions;
     const extent_geometry::OutputGeometry &layout;
     PFN_vkDestroyCuModuleNVX destroy_module{};
@@ -148,8 +171,8 @@ struct Core::Impl {
     bool uploaded{}, seeded{};
     unsigned variant{};
 
-    Impl(VmaAllocator allocator, Dimensions dimensions, const extent_geometry::OutputGeometry &layout)
-        : allocator(allocator), dimensions(dimensions), layout(layout) {
+    Impl(VmaAllocator allocator, const ModelProfile &model, Dimensions dimensions, const extent_geometry::OutputGeometry &layout)
+        : allocator(allocator), model(model), profile(model.profile), dimensions(dimensions), layout(layout) {
         VmaAllocatorInfo info{};
         vmaGetAllocatorInfo(allocator, &info);
         device = info.device;
@@ -195,7 +218,7 @@ struct Core::Impl {
     void create(ImageSpec spec) {
         auto &image = images.at(spec.id);
         image.role = spec.role;
-        for (const auto &extent : extent_geometry::images)
+        for (const auto &extent : model.images)
             if (extent.id == spec.id)
                 spec.extent = {layout.values[extent.width_column], layout.values[extent.height_column], 1};
         if (spec.role == ImageRole::depth || spec.role == ImageRole::motion)
@@ -352,23 +375,23 @@ struct Core::Impl {
             write(dispatches[binding.dispatch], binding.offset, buffers[binding.buffer].address, sizeof(VkDeviceAddress));
         for (const auto &binding : layout.textures)
             write(dispatches[binding.dispatch], binding.offset, textures[binding.texture].internal, sizeof(uint64_t));
-        for (const auto &grid : extent_geometry::grids) {
+        for (const auto &grid : model.grids) {
             auto &groups = dispatches[grid.dispatch].grid;
             for (size_t axis = 0; axis < groups.size(); ++axis)
                 groups[axis] = layout.values[grid.columns[axis]];
         }
-        for (const auto &arg : extent_geometry::arguments)
+        for (const auto &arg : model.arguments)
             write(dispatches[arg.dispatch], arg.offset, layout.values[arg.column], sizeof(uint32_t));
     }
 
     void initialize(const std::filesystem::path &path) {
-        auto sdk = sdk_bytes(path);
+        auto sdk = sdk_bytes(path, model.sdk_sha);
         import(sdk);
         size_t total = 0;
         buffers.resize(slots(profile.buffers));
         for (const auto &spec : profile.buffers) {
             VkDeviceSize bytes = spec.size;
-            for (const auto &extent : extent_geometry::buffers)
+            for (const auto &extent : model.buffers)
                 if (extent.id == spec.id) bytes = layout.values[extent.column];
             create(buffers[spec.id], bytes, spec.usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (spec.initial_data.size) {
@@ -554,18 +577,21 @@ struct Core::Impl {
     }
 };
 
-bool supports_dimensions(Dimensions dimensions) noexcept { return output_geometry(dimensions) != nullptr; }
+bool supports_dimensions(Dimensions dimensions, bool lite) noexcept {
+    return output_geometry(dimensions, model_profile(lite)) != nullptr;
+}
 
 Core::Core() = default;
 Core::~Core() = default;
 
 bool Core::initialize(VmaAllocator allocator, Dimensions dimensions,
-                      const std::filesystem::path &sdk_library, std::string &error) {
+                      const std::filesystem::path &sdk_library, std::string &error, bool lite) {
     try {
         need(allocator && !impl_, "missing caller allocator or already initialized");
-        const auto *layout = output_geometry(dimensions);
+        const auto &model = model_profile(lite);
+        const auto *layout = output_geometry(dimensions, model);
         need(layout != nullptr, "unsupported output or guide extent");
-        auto state = std::make_unique<Impl>(allocator, dimensions, *layout);
+        auto state = std::make_unique<Impl>(allocator, model, dimensions, *layout);
         state->initialize(sdk_library);
         impl_ = std::move(state);
         error.clear();
