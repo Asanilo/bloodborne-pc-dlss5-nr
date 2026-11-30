@@ -103,6 +103,54 @@ returns generation to the draw queue. The existing FSR async queue takes
 priority when explicitly requested. Omit `BB_DLSSG_ASYNC` to use the
 original draw-queue route.
 
+For the stock 2x queue comparison, one process held the clinic camera fixed
+and reserved both queue families throughout. Six 20-second windows tested
+the original handoff, the snapshot handoff on the graphics queue, and the
+same handoff on the dedicated compute queue, then reversed the order.
+Real frames/s were 65.55, 67.96, 73.16, 78.03, 69.13 and 59.46. Both
+compute windows exceeded the matching serial windows; compositor activity
+varied. The alternative second queue *in the graphics family* had no
+repeatable in-game advantage in separate reverse-order tests.
+
+A high-multiplier prototype held generated images until their individual
+presents. In one 6x trace that produced 554 complete groups and 78 real-only
+groups: 39 exhausted producer slots, each followed by a history seed. With
+the whole-group encoding and early retirement described above, the same clinic
+test produced 895 consecutive groups of five generated images and one real
+image, zero real-only groups, and 5,377 successful present returns including
+the partial boundaries. These are Vulkan presentation calls, not physical
+scanout. At 1440p Quality, a live 3x run tracked 142 patches across seven
+complete groups; median motion positions were 33.3% and 66.7%.
+
+The production Lite 6x launch also produced complete groups in the measured
+steady windows. Across separate launches the draw-queue results were 58.97
+and 67.62 real frames/s. Compute gave 64.39 and 65.85. To remove the launch
+difference, a diagnostic based on the same renderer changed the route only
+when recreating the feature at the same clinic camera angle. The order was
+draw, compute, compute, draw: 68.13, 67.53, 68.02 and 67.68 real frames/s.
+That gives 67.90 vs 67.78 real frames/s at fixed Lite 6x, within run variation.
+The dedicated queue helped stock 2x here, but Lite 6x showed no repeatable
+throughput gain from changing queue alone. In a separate synthetic workload
+with about 11 ms of rendering, the dedicated queue improved drained batch
+throughput by 2.6%; with about 2.5 ms of rendering it improved it by 17.3%.
+Queue overlap by itself cannot predict the net gain.
+
+For full-model 6x, two clean production runs gave 47.77 real frames/s
+(286.62 presenter images/s) on the original route and 56.57 (339.43) on
+dedicated compute. Both ran 2,000 consecutive steady source pairs without
+a new missed batch. This is a one-pass comparison from separate processes;
+there was no reverse-order full-model repeat. Switching FG off released the
+surplus encoded images (44,236,800 bytes per presenter slot in this session).
+FSR 3.1 then generated frames and switching back to DLSS-G rebuilt the five
+phases and ran through normal exit.
+
+One launch of the production build at 1080p Lite 6x (dedicated FG queue off,
+separate presentation queue on) lost the device shortly after the first
+generated present on driver 620.70.06. The driver logged Xid 31. The same
+binary and configuration subsequently entered the clinic, produced complete
+6x groups and exited normally without resetting the GPU. The cause of this
+first-run failure is unresolved.
+
 ### Resolution and preset changes
 
 The output table covers the 35 menu sizes up to 3840×2160 in pixel count, including
@@ -299,7 +347,7 @@ keeps the original barriers.
 
 ### Community leads for uncapped 2x–6x
 
-The player still uses stock NGX at 2x and the original 310.9.1 Ada model at
+By default the player uses stock NGX at 2x and the original 310.9.1 Ada model at
 3x–6x. The ideas below are research candidates. Fixed multiplier and source
 frame cap should remain independent controls.
 
@@ -343,10 +391,7 @@ zero in 310.9.1. A byte search also located 55 of our 57 pinned program
 blobs and all 67 initialized buffer payloads unchanged in the newer file.
 The two unmatched blobs were `Kernel_BlendCandidatesFused` and
 `Kernel_DownsampleRGBAndEstimateUIFused`. The old dispatch table cannot be
-assumed to describe the new path. First obtain a genuine Lite 2x reference,
-identify its inputs, dispatch sequence and final RGB, then check the same
-pair at 3x and 6x. Compare source FPS, GPU time per pair, and motion crops
-of the hunter's weapon, coat, railings and HUD. The verified Linux path is described above under optional performance mode. [Linux SDK release](https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16)
+assumed to describe the new path. The implementation above uses an independent Lite profile derived from stock 2x output and validated against the same input pairs across 2x–6x. [Linux SDK release](https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16)
 
 **Manual player controls.** The player chooses a fixed 2x–6x multiplier
 and a separate quality preset. Keep automatic multiplier selection out of
