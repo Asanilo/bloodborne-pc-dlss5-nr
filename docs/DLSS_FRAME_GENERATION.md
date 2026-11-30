@@ -33,7 +33,12 @@ asks NGX for Lite candidate blending when it creates the feature. With
 For a Lite session, keep only the target FG library across NGX's search
 directories (the player's DLSS folder and the folder beside bb-probe). This
 avoids an older stock FG library at 2x while direct uses the pinned Lite
-library. The geometry table covers the same 36 output sizes as the full model. The creation parameter is documented in the
+library. Stock 2x needs the updated `libbbport_dlss.so` from this candidate.
+The original full 3x–6x path still requires the 310.9.1 FG library. The two
+local launchers, `out/native-mfg/play-mfg` and `out/native-mfg/play-mfg-lite`,
+use separate runtime directories and accept the same output, DLSS quality,
+and multiplier arguments. The Lite geometry table covers the same 36 output
+sizes as the full model. The creation parameter is documented in the
 [NVIDIA 310.9.16 SDK](https://github.com/NVIDIA/DLSS/blob/v310.9.16/include/nvsdk_ngx_defs_dlssg.h).
 
 At 1080p Quality on the RTX 4060 Laptop, the stock command stream confirmed
@@ -43,6 +48,40 @@ the original schedule and three in Lite. In the moving stripe fixture the direct
 midpoint matched the stock Lite RGBA readback including a camera change.
 Across all five multipliers the eleven distinct times yielded eleven distinct
 images in order, with a maximum measured centroid error of one output pixel.
+
+With the same 310.9.16 stock library at 2x, the clinic camera held still
+at 1080p Quality. Recreating the feature selected default, Lite, Lite and
+default in that order in a single process. Each window contained four
+full five-second intervals. Default produced 2,667 real frames in 40.032 s
+(66.62/s), and Lite produced 2,900 in 40.027 s (72.45/s, +8.75%).
+The time spent on GPU commands inside NGX Evaluate averaged about 2.77 ms
+for default and 1.74 ms for Lite. This run used four GPU timestamps and
+shared the GPU with the desktop compositor. Earlier clean launches in
+separate processes yielded conflicting FPS with changing desktop and GPU
+compute activity; those runs could not isolate the effect of the model.
+
+In separate clinic camera-turn captures, a fixed scene grid tracked 83
+patches for default and 73 for Lite across five consecutive real pairs each.
+Both sets had a median generated position of 50% of the endpoint motion.
+The two turns used different endpoints, so the comparison establishes
+motion phase, not a pixel-matched quality ranking.
+
+On the final player (`9f241b3`), 1080p Quality Lite 3x produced 73.61
+real frames/s (220.77 presenter images/s). Changing the multiplier to 6x
+in the same session produced 69.88 / 419.27. Full 6x using the same
+renderer, present queue, scene and 310.9.1 full model in a separate
+session measured 46.02 / 276.08; desktop compositor load differed.
+The 6x session switched live to 1440p Performance, reinitialized at
+2560×1440 from 1280×720 with five phases, switched back to 3x and exited.
+These camera-turn sequences were sampled after the 1920×1080 presentation
+resize. At 1440p, 29 accepted tracks across two complete 6x groups had
+median positions of 17.2%, 33.5%, 50.0%, 66.0% and 83.3%. In five complete
+3x groups, 56 accepted tracks gave 33.45% and 66.2%. Four offscreen layout
+representatives also passed the phase-position check and stock Lite RGBA
+midpoint check on the final core. At 1440p with 720p guides the synthetic
+stripe moved 24 output pixels and its matching guide velocity was −12
+render pixels. Giving it −24 render pixels instead preserved stock midpoint
+identity but failed the ideal fractional-position check.
 
 ### Resolution and preset changes
 
