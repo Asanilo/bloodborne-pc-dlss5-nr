@@ -174,8 +174,14 @@ FrameGeneration::FrameGeneration(const Instance& instance_, Scheduler& scheduler
         VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(instance.GetDevice(), "vkCmdCuLaunchKernelNVX") &&
         VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(instance.GetDevice(), "vkGetImageViewHandle64NVX") &&
         instance.GetPhysicalDevice().getFeatures().shaderStorageImageWriteWithoutFormat) {
-        direct_lite = bb_env_on("BB_DLSSG_LITE");
+        const char* lite = bb_env("BB_DLSSG_LITE");
+        direct_lite = !lite || *lite == '1';
         direct_model = Dlss::DirectModelPath(direct_lite);
+        if (!lite && direct_model.empty()) {
+            // Older installations can still use the full 310.9.1 profile.
+            direct_lite = false;
+            direct_model = Dlss::DirectModelPath(false);
+        }
         direct_enabled = !direct_model.empty();
     }
 #endif

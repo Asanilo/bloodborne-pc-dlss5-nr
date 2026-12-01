@@ -2,8 +2,7 @@
 
 ## Play the native Ada candidate
 
-On branch `native/mfg`, the Linux RTX 4060 Laptop candidate uses the original
-NVIDIA 310.9.1 frame-generation programs and learned weights. At 3x–6x it
+On branch `native/mfg`, the Linux RTX 4060 Laptop candidate defaults to NVIDIA 310.9.16 Lite and also supports the full 310.9.1 model. At 3x–6x it
 computes each intermediate directly from the same two game frames. The
 2x setting uses stock NGX. The earliest 4x cascade remains an optional comparison.
 
@@ -19,13 +18,13 @@ restores HUD pixels from the rendered frame when the HUD-less scene is
 available. Changing output or internal render resolution rebuilds the generation context.
 The first real frame after the change seeds history. The log prints the actual output and
 render resolution and the selected multiplier. Outputs without a measured execution
-profile use the stock multiplier available for the GPU. The tested FG
+profile use the stock multiplier available for the GPU. The full-model FG
 library is the Linux x86-64 release `libnvidia-ngx-dlssg.so.310.9.1` (SHA-256
 `aef4c911831b0381a6afa0164b743138e8571822646b6a4226e810a035ad678e`).
 
-### Optional DLSS-G performance mode on Linux
+### Default DLSS-G performance mode on Linux
 
-Set `BB_DLSSG_LITE=1` with the official Linux FG library
+Linux defaults to Lite with the official FG library
 `libnvidia-ngx-dlssg.so.310.9.16`. Keep the Super Resolution preset and the
 frame-generation multiplier at the settings you want. With stock 2x the bridge
 asks NGX for Lite candidate blending when it creates the feature. With
@@ -34,10 +33,11 @@ For a Lite session, keep only the target FG library across NGX's search
 directories (the player's DLSS folder and the folder beside bb-probe). This
 avoids an older stock FG library at 2x while direct uses the pinned Lite
 library. Stock 2x needs the updated `libbbport_dlss.so` from this candidate.
-The original full 3x–6x path still requires the 310.9.1 FG library. The two
-local launchers, `out/native-mfg/play-mfg` and `out/native-mfg/play-mfg-lite`,
-use separate runtime directories and accept the same output, DLSS quality,
-and multiplier arguments. The Lite geometry table covers the same 36 output
+The original full 3x–6x path still requires the 310.9.1 FG library. The local launcher defaults to Lite on the draw queue:
+`./out/native-mfg/play-mfg 1920x1080 quality 6`.
+Set `BB_DLSSG_LITE=0` on that command to select the separate full runtime.
+`play-mfg-lite` remains an explicit Lite entry. Set `BB_DLSSG_ASYNC=1` to
+opt into dedicated compute independently of the model. The Lite geometry table covers the same 36 output
 sizes as the full model. The creation parameter is documented in the
 [NVIDIA 310.9.16 SDK](https://github.com/NVIDIA/DLSS/blob/v310.9.16/include/nvsdk_ngx_defs_dlssg.h).
 
@@ -347,7 +347,7 @@ keeps the original barriers.
 
 ### Community leads for uncapped 2x–6x
 
-By default the player uses stock NGX at 2x and the original 310.9.1 Ada model at
+The full-model comparison uses stock NGX at 2x and the original 310.9.1 Ada model at
 3x–6x. The ideas below are research candidates. Fixed multiplier and source
 frame cap should remain independent controls.
 

@@ -389,7 +389,7 @@ int32_t FrameGenCreateInstance(FrameGenInstance& fg, VkCommandBuffer command,
     // Depth and motion vectors come at the scene's render size, smaller than the frame.
 #ifndef _WIN32
     // Public create-time options in the Linux 310.9.16 SDK; older headers use the same string API.
-    if (const char* lite = std::getenv("BB_DLSSG_LITE"); lite && *lite == '1') {
+    if (const char* lite = std::getenv("BB_DLSSG_LITE"); !lite || *lite == '1') {
         NVSDK_NGX_Parameter_SetUI(fg.parameters, "DLSSG.LiteCandidateBlendingEnabled", 1);
         NVSDK_NGX_Parameter_SetUI(fg.parameters, "DLSSG.UserInterfaceRecompositionEnabled", 0);
     }
